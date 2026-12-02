@@ -173,8 +173,11 @@ REQUIREMENTS = NvidiaRequirements(
         # the wo_b publish follows FlashMLA's sparse decode; on GB300 it is also
         # the faster backend at batch 1-8
         "dsv4_attn_backend": frozenset({"flashmla"}),
-        # the paged SWA cache, not a request window
-        "enable_encoder_swa_bounded_replay": frozenset({False}),
+        # either SWA cache: under encoder replay (a per-request window) the attention
+        # slots decline (chain.swapab_takes / core_lean_takes, sched_ahead) and SGLang's
+        # backend.forward runs, which commits the window; the KV store goes through
+        # get_swa_raw_buffer / get_swa_out_cache_loc, which address the window
+        "enable_encoder_swa_bounded_replay": frozenset({False, True}),
         # the kernels read weights in place, after SGLang's last conversion
         "startup_weight_load_mode": frozenset({"serial"}),
         # EP2: the trivial expert placement (rank r holds experts [r * 192, r * 192 +
