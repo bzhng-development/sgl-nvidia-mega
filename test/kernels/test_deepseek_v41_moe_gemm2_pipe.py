@@ -149,6 +149,58 @@ def test_late_route_record(target_layer, build):
 
 
 @needs_moe
+@pytest.mark.parametrize("rows", [24, 30, 36, 42, 48])
+@pytest.mark.parametrize("late", [False, True], ids=["eager", "late_record"])
+def test_gemm2_k128_wide_rows(target_layer, rows, late):
+    """Slot gemm2_k128_wide against the served register-pool GEMM2, from few distinct
+    experts (several tiles an expert, most tiles empty) to nearly all distinct; replayed
+    from a graph with new routes each time, once behind a producer that writes the route
+    record late."""
+    top_k = 6
+    common = dict(top_k=top_k, max_rows=reg.SERVED_MAX_ROWS, **BUILDS["pool"])
+    pool = reg.RoutedExpertGemm(*target_layer, **common)
+    slot = reg.RoutedExpertGemm(
+        *target_layer, **common, gemm2_k128=True, gemm2_k128_wide=True
+    )
+    ctas = reg.max_ctas(rows, top_k, 384)
+    assert reg.gemm2_k128_applies(ctas, wide=True) and not reg.gemm2_k128_applies(ctas)
+    gen = torch.Generator().manual_seed(rows)
+    x_q, x_s = single._quantized_rows(rows, gen)
+    record = torch.zeros(reg.route_words(ctas), dtype=torch.int32, device="cuda")
+    good = torch.zeros_like(record)
+    out = torch.empty((rows * top_k * reg.TILE, reg.HIDDEN), dtype=torch.bfloat16,
+                      device="cuda")  # fmt: skip
+    alt = torch.cuda.Stream()
+
+    def body():
+        if late:
+            main = torch.cuda.current_stream()
+            alt.wait_stream(main)
+            with torch.cuda.stream(alt):
+                late_copy(good, record)
+            main.wait_stream(alt)
+        slot._gemms(x_q, x_s, record, ctas, gemm2_rows=out)
+
+    body()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        body()
+    for distinct in (top_k + 2, rows, rows * 2, rows * 3, min(rows * 5, 384)):
+        ids = single._routing(rows, distinct, gen, 384, top_k).cuda()
+        ref = _gathered(*_run(pool, x_q, x_s, ids))
+        permuted, fresh = slot._route(ids, rows, ctas)
+        torch.cuda.synchronize()
+        good.copy_(fresh)
+        record.zero_() if late else record.copy_(fresh)
+        out.fill_(float("nan"))
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_bitwise(ref, _gathered(out, permuted), f"{rows} rows, {distinct}")
+
+
+@needs_moe
 def test_gemm2_k128_dynamic_tiles_and_counter_reset(target_layer):
     """Slot gemm2_k128_3cta inside the 18-64 CTA dispatch range with enough distinct
     routes to require dynamic work stealing beyond the initial grid, run twice on the

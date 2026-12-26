@@ -331,7 +331,9 @@ DRAFT_SLOTS = frozenset(
 # target_lm_head_xload: with target_lm_head_mxfp8, the stream's build that brings the rows
 # of x in as 16-byte loads all issued before their shared stores, so the first MMAs wait one
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
+# gemm2_k128_wide: with gemm2_k128_3cta, that GEMM2 also at 24 rows and up (bitwise)
 OPT_IN_SLOTS = (
+    "gemm2_k128_wide",
     "hop_b_cap16",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
@@ -487,6 +489,7 @@ def slot_reasons() -> list[str]:
         ("moe_balanced", "moe"),
         ("attn_indexer_logits_q6", "attn_indexer"),
         ("gemm2_k128_3cta", "gemm2_pipe"),
+        ("gemm2_k128_wide", "gemm2_k128_3cta"),
         ("gemm2_reg_pool", "gemm2_pipe"),
         ("target_lm_head_xload", "target_lm_head_mxfp8"),
     ):
@@ -627,6 +630,11 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot gemm2_k128_3cta: 256-thread 3-CTA/SM K=128 dynamic routed GEMM2
         "gemm2_k128_3cta": any(
             getattr(slot.gemm, "gemm2_k128", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot gemm2_k128_wide: that GEMM2 at 24 rows and up
+        "gemm2_k128_wide": any(
+            getattr(slot.gemm, "gemm2_k128_wide", False)
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         # slot gemm2_pipe: a layer's GEMM2 on the pipelined build

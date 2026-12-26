@@ -29,7 +29,12 @@ def gemm2_options(slots) -> dict:
     pipe = "gemm2_pipe" in slots
     registers = GEMM2_POOL_REGISTERS if pipe and "gemm2_reg_pool" in slots else 0
     gemm2_k128 = pipe and "gemm2_k128_3cta" in slots
-    return dict(gemm2_pipe=pipe, gemm2_registers=registers, gemm2_k128=gemm2_k128)
+    return dict(
+        gemm2_pipe=pipe,
+        gemm2_registers=registers,
+        gemm2_k128=gemm2_k128,
+        gemm2_k128_wide=gemm2_k128 and "gemm2_k128_wide" in slots,
+    )
 
 
 def gemm2_pool_summary(bound: routed.Bound) -> str:

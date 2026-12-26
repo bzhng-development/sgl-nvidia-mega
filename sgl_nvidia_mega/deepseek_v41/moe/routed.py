@@ -394,6 +394,7 @@ def build(
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
     gemm2_k128: bool = False,
+    gemm2_k128_wide: bool = False,
 ) -> Bound:
     """A routed-expert GEMM pair per MoE layer; every rank agrees, or none is built."""
     m = model.model
@@ -407,6 +408,7 @@ def build(
         gemm2_pipe=gemm2_pipe,
         gemm2_registers=gemm2_registers,
         gemm2_k128=gemm2_k128,
+        gemm2_k128_wide=gemm2_k128_wide,
     )
 
 
@@ -420,6 +422,7 @@ def build_layers(
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
     gemm2_k128: bool = False,
+    gemm2_k128_wide: bool = False,
 ) -> Bound:
     """``build`` over a list of decoder layers (the target's, or the draft's stages),
     keyed by ``layer_id``. With ``shared_ll``, each built layer's shared expert on the
@@ -461,7 +464,9 @@ def build_layers(
             use_k128 = gemm2_k128 and (
                 not widths
                 or any(
-                    gemm2_k128_applies(max_ctas(w, experts.top_k, weights[0].size(0)))
+                    gemm2_k128_applies(
+                        max_ctas(w, experts.top_k, weights[0].size(0)), gemm2_k128_wide
+                    )
                     for w in widths
                 )
             )
@@ -479,6 +484,7 @@ def build_layers(
                 gemm2_pipe=gemm2_pipe,
                 gemm2_registers=gemm2_registers,
                 gemm2_k128=use_k128,
+                gemm2_k128_wide=gemm2_k128_wide,
             )
             gate = gate_topk and gemm.gate_topk_kernel is not None and gate_applies(mlp)
             slots[i] = MoeSlot(mlp, gemm, gate=gate)

@@ -175,14 +175,22 @@ def load_kernels(device_index: int) -> dict[str, _Kernel]:
 GEMM2_K128_MIN_CTAS = 15
 GEMM2_K128_MAX_CTAS = 64
 GEMM2_K128_SMEM_BYTES = 111616
+# slot gemm2_k128_wide: the same build from 24 verify rows (144 token tiles) up to the
+# routed pair's widest step. A wide launch has up to half its tiles empty; the stateless
+# build's static assignment stops at the active ones (bitwise; one B300, the MoE half: 0-1.3
+# us faster at 24 rows, 2.6-4.0 at 36, 5.2-6.4 at 48; no gain at 12-18)
+GEMM2_K128_WIDE_MIN_CTAS = 144
 
 ROUTER_2STAGE_EAGER_SLOTS = 16
 ROUTER_2STAGE_CAPTURE_SLOTS = 64
 
 
-def gemm2_k128_applies(ctas: int) -> bool:
-    """Whether ``ctas`` token tiles fall inside the K=128 3-CTA/SM dispatch range."""
-    return GEMM2_K128_MIN_CTAS <= ctas <= GEMM2_K128_MAX_CTAS
+def gemm2_k128_applies(ctas: int, wide: bool = False) -> bool:
+    """Whether ``ctas`` token tiles fall inside the K=128 3-CTA/SM dispatch range;
+    ``wide`` (slot gemm2_k128_wide) adds the launches of 24 rows and up."""
+    return GEMM2_K128_MIN_CTAS <= ctas <= GEMM2_K128_MAX_CTAS or (
+        wide and ctas >= GEMM2_K128_WIDE_MIN_CTAS
+    )
 
 
 def register_pool(source: str, registers: int) -> str:
@@ -618,6 +626,7 @@ class RoutedExpertGemm:
         gate_route: bool = False,
         gate_route_quant: bool = False,
         deal_group: int = -1,
+        gemm2_k128_wide: bool = False,
     ):
         """``router_experts``: the router's expert count (default: the local ones);
         ``expert_offset``: the router id of local expert 0 (expert parallelism);
@@ -728,6 +737,7 @@ class RoutedExpertGemm:
             else None
         )
         self.gemm2_k128 = load_gemm2_k128(w13.device.index) if gemm2_k128 else None
+        self.gemm2_k128_wide = bool(gemm2_k128_wide and gemm2_k128)
         self._gemm2_k128_map = (
             _weight_map(w2, HIDDEN, PADDED, 1) if self.gemm2_k128 is not None else None
         )
@@ -769,7 +779,7 @@ class RoutedExpertGemm:
         if (
             self.gemm2_k128 is not None
             and gemm2 is self.gemm2_pipe
-            and gemm2_k128_applies(grid2[1])
+            and gemm2_k128_applies(grid2[1], self.gemm2_k128_wide)
         ):
             k128, g128 = self.gemm2_k128
             max_active_ctas = (grid2[1] + 1) // 2 if self.deal_group >= 0 else grid2[1]

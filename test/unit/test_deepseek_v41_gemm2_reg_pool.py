@@ -19,23 +19,29 @@ def test_the_slot_needs_gemm2_pipe(monkeypatch):
 
 def test_gemm2_options():
     assert moe.gemm2_options(set()) == dict(
-        gemm2_pipe=False, gemm2_registers=0, gemm2_k128=False
+        gemm2_pipe=False, gemm2_registers=0, gemm2_k128=False, gemm2_k128_wide=False
     )
     assert moe.gemm2_options({"gemm2_pipe"}) == dict(
-        gemm2_pipe=True, gemm2_registers=0, gemm2_k128=False
+        gemm2_pipe=True, gemm2_registers=0, gemm2_k128=False, gemm2_k128_wide=False
     )
     assert moe.gemm2_options({"gemm2_reg_pool"}) == dict(
-        gemm2_pipe=False, gemm2_registers=0, gemm2_k128=False
+        gemm2_pipe=False, gemm2_registers=0, gemm2_k128=False, gemm2_k128_wide=False
     )
     assert moe.gemm2_options({"gemm2_pipe", "gemm2_reg_pool"}) == dict(
-        gemm2_pipe=True, gemm2_registers=96, gemm2_k128=False
+        gemm2_pipe=True, gemm2_registers=96, gemm2_k128=False, gemm2_k128_wide=False
     )
     assert moe.gemm2_options({"gemm2_pipe", "gemm2_k128_3cta"}) == dict(
-        gemm2_pipe=True, gemm2_registers=0, gemm2_k128=True
+        gemm2_pipe=True, gemm2_registers=0, gemm2_k128=True, gemm2_k128_wide=False
     )
     assert moe.gemm2_options(
         {"gemm2_pipe", "gemm2_reg_pool", "gemm2_k128_3cta"}
-    ) == dict(gemm2_pipe=True, gemm2_registers=96, gemm2_k128=True)
+    ) == dict(
+        gemm2_pipe=True, gemm2_registers=96, gemm2_k128=True, gemm2_k128_wide=False
+    )
+    assert moe.gemm2_options({"gemm2_pipe", "gemm2_k128_3cta", "gemm2_k128_wide"})[
+        "gemm2_k128_wide"
+    ]
+    assert not moe.gemm2_options({"gemm2_pipe", "gemm2_k128_wide"})["gemm2_k128_wide"]
 
 
 def test_the_cap_replaces_the_launch_bound():
@@ -55,6 +61,17 @@ def test_gemm2_k128_dispatch_boundaries():
     assert not reg.gemm2_k128_applies(reg.max_ctas(1, 6, 192))
     assert reg.gemm2_k128_applies(reg.max_ctas(5, 3, 128))
     assert reg.gemm2_k128_applies(reg.max_ctas(6, 6, 192))
+
+
+def test_gemm2_k128_wide_dispatch():
+    wide = [reg.max_ctas(rows, 6, 384) for rows in (24, 30, 36, 42, 48)]
+    assert all(reg.gemm2_k128_applies(ctas, wide=True) for ctas in wide)
+    assert not any(reg.gemm2_k128_applies(ctas) for ctas in wide)
+    # batch 2 and 3 stay on the work-stealing build with the slot on
+    assert not any(
+        reg.gemm2_k128_applies(reg.max_ctas(rows, 6, 384), wide=True)
+        for rows in (12, 18)
+    )
 
 
 def test_gemm2_k128_smem_budget():
