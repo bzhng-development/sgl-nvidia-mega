@@ -35,7 +35,7 @@ class HopA:
         return self._runner.split is not None
 
     def published(self, partial: torch.Tensor) -> bool:
-        return self._runner.hop._published is partial
+        return self._runner.hop_for(partial.shape[0])._published is partial
 
     def collect(self, partial, residual, post_mix, comb, pre, norm_weight, eps):
         """(updated streams, normed FFN input) of the published ``partial``."""
@@ -45,7 +45,7 @@ class HopA:
 
     def finalize(self, *args, rows: int, mxfp8_out=None, collapse: bool = False):
         """Hop B: ``AllReduceMHC.finalize`` of a deferred MoE output of ``rows`` rows, on
-        the hop A mailbox or, past its capacity, slot hop_b_wide's."""
+        the small mailbox or, past its capacity, the wide one."""
         return self._runner.hop_for(rows).finalize(
             *args, mxfp8_out=mxfp8_out, collapse=collapse
         )
@@ -71,6 +71,7 @@ def build(
     mbarrier_exchange: bool = False,
     final_collapse: bool = False,
     wo_b_split: bool = False,
+    hop_a_wide: bool = False,
 ) -> tuple[Optional[HopA], str]:
     """(the hop, "") or (None, why not). Collective over the TP group: a failure on
     any rank raises on every rank; an unsupported wo_b leaves the hop off. ``hop_b``
@@ -81,7 +82,8 @@ def build(
     ``mbarrier_exchange`` (slot hop_mbar) and ``final_collapse`` (slot
     hop_final_collapse, with ``hop_b``) are AllReduceMHC's, on every mailbox;
     ``wo_b_split`` (slot wo_b_publish_split) repacks every target layer's wo_b for muLLM's
-    split-K publishing projection at 1-8 rows."""
+    split-K publishing projection at 1-8 rows; ``hop_a_wide`` (slot hop_a_wide) runs hop A
+    at 17-48 rows too, on the wide mailbox."""
     from sgl_nvidia_mega.deepseek_v41.sm103.runner import Runner, SplitPublisher
 
     m = model.model
@@ -93,6 +95,7 @@ def build(
         batch2=batch2,
         hop_b_wide=hop_b_wide,
         cap16=hop_b_cap16,
+        hop_a_wide=hop_a_wide,
     )
     rows, hop_b_rows = lay.hop_a_rows, lay.hop_b_rows
     if not rows:
@@ -105,8 +108,8 @@ def build(
             hidden=cfg.hidden_size,
             hc_mult=cfg.hc_mult,
             top_k=cfg.num_experts_per_tok,
-            hop_a_rows=lay.capacity,
-            hop_b_wide_rows=lay.wide_capacity,
+            capacity=lay.capacity,
+            wide_capacity=lay.wide_capacity,
             deadline_s=ctx.deadline_s,
             hop_b=hop_b,
             early_trigger=early_trigger,

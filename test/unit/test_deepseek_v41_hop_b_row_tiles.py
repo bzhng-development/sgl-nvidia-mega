@@ -155,3 +155,123 @@ def test_batch_1_and_2_hops_touch_only_the_small_mailbox():
     assert calls == ["small", "small", "wide", "wide", "wide"]
     runner.hop_wide = None
     assert runner.hop_for(48) is runner.hop
+
+
+def test_hop_a_wide_puts_wide_hops_on_the_wide_mailbox_only():
+    """Slot hop_a_wide: 17-48 rows share hop_b_wide's mailbox; 6 and 12 keep the small one."""
+    lay = plan.hop_layout(
+        WIDTHS, hop_b=True, batch2=True, hop_b_wide=True, hop_a_wide=True
+    )
+    assert (lay.hop_a_rows, lay.hop_b_rows) == (WIDTHS, WIDTHS)
+    assert (lay.capacity, lay.wide_capacity) == (16, 48)
+    alone = plan.hop_layout(
+        WIDTHS, hop_b=False, batch2=True, hop_b_wide=False, hop_a_wide=True
+    )
+    assert (alone.hop_a_rows, alone.hop_b_rows) == (WIDTHS, ())
+    # hop B writes no row tiles there, so its row-tile consumer is not built
+    assert (alone.wide_capacity, alone.wide_row_tiles) == (48, False)
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_the_plan_serves_hop_a_past_16_rows_only_with_the_slot(wide):
+    facts = plan.Facts(hop_a=True, hop_a_wide=wide)
+    served = [w for w in (6, 12, 18, 24, 48) if plan.slots(w, facts).hop_a]
+    assert served == ([6, 12, 18, 24, 48] if wide else [6, 12])
+
+
+def test_wo_a_writes_row_tile_scales_only_for_the_8_row_tiles():
+    """9-16 rows publish on 8-row tiles; the tall tile of 17-48 rows reads plain scales."""
+    from sgl_nvidia_mega.deepseek_v41.attention.step import _publish_row_tiles
+
+    publish = object()
+    got = [w for w in (6, 8, 9, 16, 17, 48) if _publish_row_tiles(w, publish)]
+    assert got == [9, 16]
+    assert not _publish_row_tiles(12, None)
+
+
+def _runner_with_two_mailboxes():
+    from sgl_nvidia_mega.deepseek_v41.sm103.runner import Runner
+
+    def hop(name, capacity):
+        h = mock.Mock(name=name, return_value=name)
+        h.capacity, h._published = capacity, None
+        return h
+
+    def publisher(hop):
+        def publish(wo_b, prepared):
+            hop._published = prepared[0]
+            return prepared[0]
+
+        return mock.Mock(side_effect=publish, prepare=lambda wo_b, o: (o,))
+
+    runner = Runner.__new__(Runner)
+    runner.hop, runner.hop_wide = hop("small", 16), hop("wide", 48)
+    runner.publisher = publisher(runner.hop)
+    runner.publisher_wide = publisher(runner.hop_wide)
+    runner.split, runner._inject_after, runner._hop_calls = None, None, 0
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("rows", "mailbox"), [(12, "small"), (16, "small"), (18, "wide")]
+)
+def test_publish_and_collect_meet_on_the_same_mailbox(rows, mailbox):
+    from sgl_nvidia_mega.deepseek_v41.boundary.hop_a import HopA
+
+    runner = _runner_with_two_mailboxes()
+    hop = HopA(runner, (6, 12, 18))
+    x = torch.zeros(rows, 4)
+    partial = hop.publish_wo_b(None, x)
+    assert hop.published(partial)
+    assert hop.collect(partial, *[None] * 5, 1e-6) == mailbox
+
+
+@pytest.mark.parametrize("rows", [12, 18])
+def test_an_uncollected_publish_is_refused_on_either_mailbox(rows):
+    runner = _runner_with_two_mailboxes()
+    runner.publish_wo_b(None, torch.zeros(rows, 4))
+    with pytest.raises(RuntimeError, match="not reduced by the hop"):
+        runner.check_consumed()
+    runner.check_consumed()
+
+
+@pytest.mark.parametrize(
+    ("rows", "tile"),
+    [(1, 8), (16, 8), (17, 24), (24, 24), (30, 32), (36, 48), (48, 48)],
+)
+def test_one_tall_row_tile_holds_every_row_past_16(rows, tile):
+    from sgl_nvidia_mega.deepseek_v41.sm103 import wo_b_publish
+
+    assert wo_b_publish.cta_rows(rows) == tile
+
+
+@pytest.mark.parametrize("rows", [6, 12, 18, 48, 49])
+def test_the_publisher_takes_only_the_scale_layout_its_tile_reads(monkeypatch, rows):
+    from sgl_nvidia_mega.deepseek_v41.sm103 import wo_b_publish
+
+    monkeypatch.setattr(mxfp8_ll, "supported", lambda: True)
+    k = 256
+    linear = SimpleNamespace(
+        weight=torch.zeros(HIDDEN, k, dtype=torch.float8_e4m3fn),
+        weight_scale_inv_swizzled=torch.zeros(1),
+        bias=None,
+    )
+    publisher = wo_b_publish.PublishingMxfp8Linear(
+        SimpleNamespace(capacity=48, hidden_size=HIDDEN)
+    )
+    codes = torch.zeros(rows, k, dtype=torch.float8_e4m3fn)
+    plain = (codes, torch.zeros(k // 128 * 512, dtype=torch.uint8))
+    tiles = mxfp8_ll.RowTileMxfp8(
+        codes, torch.zeros(mxfp8_ll.scale_bytes(rows, k), dtype=torch.uint8)
+    )
+    short = (codes, plain[1][:-1])
+    taken = [publisher.prepare(linear, x) is not None for x in (plain, tiles)]
+    if rows == 6:  # one 8-row tile: the two layouts are the same bytes
+        assert taken == [True, True]
+    elif rows == 12:
+        assert taken == [False, True]
+    elif rows <= 48:
+        assert taken == [True, False]
+        assert publisher.prepare(linear, short) is None
+    else:
+        assert taken == [False, False]

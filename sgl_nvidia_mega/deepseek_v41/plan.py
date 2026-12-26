@@ -19,6 +19,9 @@ TWO_SHOT_MIN_ROWS = 49  # measured slower than SGLang's fused kernel at 37 rows
 # hop_a_batch2, 9-16 on the fused wo_a's row-tile scales; the mailbox holds this many rows
 HOP_A_MAX_ROWS = 16
 HOP_A_BATCH1_ROWS = 8
+# slot hop_a_wide: 17-48 rows on one tall row tile per CTA (plain 128x4 scales), on the
+# wide mailbox hop B's 17-48 rows use, so narrower hops keep the small one
+HOP_A_WIDE_MAX_ROWS = 48
 # hop B (the MoE post) serves hop A's widths; with slot hop_b_wide up to the routed pair's
 # widest step, and past 8 rows it writes the next input's scales per 8-row tile for
 # wqkv_a's wide low-latency GEMM
@@ -55,6 +58,7 @@ class Facts(msgspec.Struct, frozen=True):
 
     hop_a: bool = False  # the wo_b publish and the Lamport mailbox built
     hop_a_reason: str = ""
+    hop_a_wide: bool = False  # slot hop_a_wide: hop A at 17-48 rows too
     routed: bool = False  # the routed-expert GEMM pair (and its top-k) built
     embed: bool = False  # the whole embedding table replicated on every rank
     engram_prefetch: bool = False  # every Engram layer prefetches, checked at build
@@ -68,7 +72,9 @@ def max_rows(two_shot: bool) -> int:
     return MAX_ROWS if two_shot else ROUTED_MAX_ROWS
 
 
-def hop_a_max_rows(batch2: bool) -> int:
+def hop_a_max_rows(batch2: bool, wide: bool = False) -> int:
+    if wide:
+        return HOP_A_WIDE_MAX_ROWS
     return HOP_A_MAX_ROWS if batch2 else HOP_A_BATCH1_ROWS
 
 
@@ -78,27 +84,36 @@ def hop_b_max_rows(wide: bool, hop_a_rows: int) -> int:
 
 
 class HopLayout(msgspec.Struct, frozen=True):
-    """Hop A / hop B widths and the mailboxes that hold them: hop A's widths (and hop B
-    at them) on a mailbox of hop A's capacity; hop B's wider widths (slot hop_b_wide)
-    on a second one, so the batch-1 / batch-2 hops never address the 48-row mailbox."""
+    """Hop A / hop B widths and the mailboxes that hold them: widths up to hop A's
+    batch-1 / batch-2 capacity on a mailbox of that size; wider ones (slots hop_b_wide,
+    hop_a_wide) on a second one, which both hops share, so the batch-1 / batch-2 hops
+    never address the 48-row mailbox."""
 
     hop_a_rows: tuple
     hop_b_rows: tuple
-    capacity: int  # the hop A mailbox
-    wide_capacity: int  # the hop_b_wide mailbox; 0 when no hop B width is past hop A's
+    capacity: int  # the small mailbox
+    wide_capacity: int  # the wide mailbox; 0 when no hop width is past the small one
     row_tiles: bool  # hop B on the hop A mailbox writes row-tile scales past 8 rows
     wide_row_tiles: bool
 
 
 def hop_layout(
-    widths, *, hop_b: bool, batch2: bool, hop_b_wide: bool, cap16: bool = False
+    widths,
+    *,
+    hop_b: bool,
+    batch2: bool,
+    hop_b_wide: bool,
+    cap16: bool = False,
+    hop_a_wide: bool = False,
 ) -> HopLayout:
     capacity = hop_a_max_rows(batch2)
-    hop_a_rows = tuple(w for w in widths if w <= capacity)
-    # slot hop_b_cap16: hop B stays on hop A's widths, so no wide mailbox is built
+    hop_a_max = hop_a_max_rows(batch2, hop_a_wide)
+    hop_a_rows = tuple(w for w in widths if w <= hop_a_max)
+    # slot hop_b_cap16: hop B stays on the small mailbox's widths
     hop_b_max = hop_b_max_rows(hop_b_wide and not cap16, capacity)
     hop_b_rows = tuple(w for w in widths if w <= hop_b_max) if hop_b else ()
-    wide = [w for w in hop_b_rows if w > capacity]
+    wide_b = [w for w in hop_b_rows if w > capacity]
+    wide = wide_b + [w for w in hop_a_rows if w > capacity]
     return HopLayout(
         hop_a_rows=hop_a_rows,
         hop_b_rows=hop_b_rows,
@@ -107,7 +122,7 @@ def hop_layout(
         # only slot hop_b_wide's chains read row tiles (runtime.row_tile_layers)
         row_tiles=hop_b_wide
         and any(HOP_A_BATCH1_ROWS < w <= capacity for w in hop_b_rows),
-        wide_row_tiles=bool(wide),
+        wide_row_tiles=bool(wide_b),
     )
 
 
@@ -121,7 +136,7 @@ def slots(rows: int, facts: Facts) -> Slots:
             f"{rows} rows are outside the covered widths 1-{max_rows(facts.two_shot)}"
         )
     return Slots(
-        hop_a=facts.hop_a and rows <= HOP_A_MAX_ROWS,
+        hop_a=facts.hop_a and rows <= hop_a_max_rows(True, facts.hop_a_wide),
         fast_gate=facts.routed and rows in fast_gate_rows(facts.fast_gate_wide),
         routed=facts.routed and rows <= ROUTED_MAX_ROWS,
         embed=facts.embed,

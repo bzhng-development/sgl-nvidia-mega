@@ -39,8 +39,10 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads, by file under the sglang package;
 # test/unit/test_contract.py pins them.
-# the widest step whose capture mean runs on the mHC stats stream
+# the widest step whose capture mean runs on the mHC stats stream, and with slot
+# aux_mean_wide
 AUX_MEAN_MAX_ROWS = 16
+AUX_MEAN_WIDE_MAX_ROWS = 48
 
 SGLANG_READS = {
     "srt/models/deepseek_v4_mhc.py": (
@@ -155,12 +157,16 @@ class Boundaries:
         final_collapse: bool = False,
         head_norm=None,
         draft_hop=None,
+        aux_mean_wide: bool = False,
     ):
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
         from sgl_nvidia_mega.deepseek_v41.boundary import prenorm as _prenorm
 
         self._mhc = mhc
+        self._aux_mean_rows = (
+            AUX_MEAN_WIDE_MAX_ROWS if aux_mean_wide else AUX_MEAN_MAX_ROWS
+        )
         # the coefficients: SGLang's, or the DeepGEMM prenorm's at decode rows
         self.prenorm = prenorm
         self._prenorm = _prenorm
@@ -493,8 +499,9 @@ class Boundaries:
     def _aux_mean(self, streams, stream, st: BoundaryState) -> torch.Tensor:
         """The draft head's capture of a layer's attention input: on the stats stream
         beside the attention when the layer has one and the step is narrow (the main
-        stream otherwise: at wide steps the side stream competes with the attention)."""
-        if stream is None or streams.shape[0] > AUX_MEAN_MAX_ROWS:
+        stream otherwise: at wide steps the side stream competes with the attention;
+        slot aux_mean_wide keeps it on the side stream there too)."""
+        if stream is None or streams.shape[0] > self._aux_mean_rows:
             return streams.mean(dim=1)
         self._log_served(
             "DSpark capture mean on the mHC stats stream", streams.shape[0]

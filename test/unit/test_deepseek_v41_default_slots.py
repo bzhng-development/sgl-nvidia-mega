@@ -75,6 +75,9 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "draft_lm_head_mxfp8",
         # no served gain shown
         "hop_b_cap16",
+        # not measured in serving yet
+        "hop_a_wide",
+        "aux_mean_wide",
     ],
 )
 def test_the_remaining_slots_stay_opt_in(slot):
