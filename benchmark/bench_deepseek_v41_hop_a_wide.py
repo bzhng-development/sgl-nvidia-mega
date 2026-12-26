@@ -243,6 +243,8 @@ def linear_float(linear):
 def cupti_us(fn, launches, iters):
     from flashinfer.testing.utils import bench_gpu_time_with_cupti
 
+    fn()  # loads every kernel: a first launch inside the capture can invalidate it
+    torch.cuda.synchronize()
     times = bench_gpu_time_with_cupti(
         fn, dry_run_iters=5, repeat_iters=iters, use_cuda_graph=True, cold_l2_cache=True
     )

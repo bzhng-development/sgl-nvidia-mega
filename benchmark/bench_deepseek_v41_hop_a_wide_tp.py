@@ -12,15 +12,16 @@ different rank sleeps before each layer. The reference is SGLang's own kernels o
 same tensors: all_reduce_mhc_post_combine_norm for hop A and
 moe_finalize_all_reduce_mhc_post_combine_norm for hop B. The hops may differ from them
 by one BF16 rounding of a few values in 10^5; a stale 16-byte fragment differs by the
-size of the row. A last step plants a stale fragment and must see it reported.
+size of the row. The normalized rows are checked against torch on the hop's own streams.
+A last step plants a stale fragment and must see it reported.
 
   torchrun --nproc_per_node 4 benchmark/bench_deepseek_v41_hop_a_wide_tp.py --parity --timing
   python benchmark/bench_deepseek_v41_hop_a_wide_tp.py --emulate   # one GPU, four ranks
 
-``--emulate`` runs four ranks on four streams of one GPU. ``multimem.st`` is undefined on
-ordinary memory, so there each multicast becomes four ordinary stores; it covers the
-indexing, the generations and the waits, not NVLink's ordering. Its reference is torch,
-and its second hop is the separate publish kernel (the finalize's multicast is CUDA C++).
+``--emulate`` runs hop A for four ranks on one GPU, each with its own mailbox, against
+torch. ``multimem.st`` is undefined on ordinary memory, so there each multicast becomes
+four ordinary stores, and every rank publishes before any collects. It covers the
+indexing, the scales and the generations, not the race between ranks.
 
 ``--timing`` reads kernel start and end times from CUPTI (torch.profiler) over graph
 replays of a 40-layer chain: fused wo_a, wo_b, all-reduce + mHC, MoE router.
@@ -105,9 +106,8 @@ class Rank:
             return RowTileMxfp8(codes, a.scales)
         return codes, a.scales
 
-    def hops(self, rows, skew, finalize):
-        """The layers' outputs: (wo_b partial, hop A outputs, hop B partial or None,
-        hop B outputs)."""
+    def hops(self, rows, skew):
+        """Per layer: (wo_b partial, hop A's outputs, hop B's outputs)."""
         out = []
         for index, (linear, a) in enumerate(zip(self.linears, self.inputs[rows])):
             if skew and index % TP == self.rank:
@@ -119,11 +119,9 @@ class Rank:
             hop_a = self.runner.hop_a(partial, *mix)
             self.runner.check_consumed()
             hop = self.runner.hop_for(rows)
-            if finalize:
-                hop_b = hop.finalize(a.gemm2, a.weights, a.idx.view(rows, TOP_K),
-                                     a.shared, *mix)  # fmt: skip
-            else:
-                hop_b = hop(a.shared, *mix)
+            hop_b = hop.finalize(
+                a.gemm2, a.weights, a.idx.view(rows, TOP_K), a.shared, *mix
+            )
             out.append((partial, hop_a, hop_b))
         return out
 
@@ -216,94 +214,131 @@ def emulated_runners(deadline_s):
 
 
 def torch_boundary(partials, a):
-    """The hop in torch: rank-order FP32 sum of the partials, post mix, collapse, norm."""
-    y = partials[0].float()
-    for p in partials[1:]:
-        y = y + p.float()
-    y = y.bfloat16().float()
-    streams = a.post[:, :, None] * y[:, None] + torch.einsum(
-        "mst,msh->mth", a.comb, a.residual.float()
-    )
-    streams = streams.bfloat16()
-    collapsed = torch.einsum("mh,mhd->md", a.pre, streams.float())
-    normed = collapsed * torch.rsqrt(collapsed.square().mean(-1, keepdim=True) + EPS)
-    return streams, (normed * a.norm.float()).bfloat16()
+    """The hop's streams in torch, rounded to BF16 where the consumer rounds: the FP32
+    sum of the partials in its order, then the post mix."""
+    p = [x.float() for x in partials]
+    y = ((p[0] + p[1]) + (p[2] + p[3])).bfloat16().float()
+    mixed = a.post[:, :, None] * y[:, None]
+    for source in range(HC):
+        mixed = mixed + a.residual[:, source, None].float() * a.comb[:, source, :, None]
+    return mixed.bfloat16()
+
+
+def torch_norm(streams, a):
+    """The next input of ``streams``: their collapse and norm. A hop's normalized output
+    is checked against its own streams, because the collapse can cancel and turn one
+    BF16 rounding of a stream into a large relative difference."""
+    collapsed = torch.zeros_like(streams[:, 0], dtype=torch.float32)
+    for target in range(HC):
+        collapsed = collapsed + streams[:, target].float() * a.pre[:, target, None]
+    collapsed = collapsed.bfloat16().float()
+    inverse = torch.rsqrt(collapsed.square().mean(-1, keepdim=True) + EPS)
+    return (collapsed * inverse * a.norm.float()).bfloat16()
 
 
 def emulate(args):
-    main = torch.cuda.current_stream()
+    main = torch.cuda.Stream()  # graphs cannot be captured on the default stream
+    torch.cuda.set_stream(main)
     runners = emulated_runners(args.deadline)
     ranks = [
         Rank(r, runners[r], torch.cuda.Stream(), args.layers, args.rows, args.seed)
         for r in range(TP)
     ]
 
-    def step(rows, runs):
-        """New inputs, a random delay, then ``runs``, each on its rank's stream."""
-        for r in ranks:
-            with torch.cuda.stream(r.stream):
-                r.stream.wait_stream(main)
-                r.load(rows)
-                torch.cuda._sleep(random.randrange(1, args.max_skew_us) * SLEEP_PER_US)
-        for r, run in zip(ranks, runs):
-            with torch.cuda.stream(r.stream):
-                run()
+    def join():
         for r in ranks:
             main.wait_stream(r.stream)
 
-    graphs = {}
-    for rows in args.rows:
-        for skew in (False, True):
-            # eager first: every kernel compiled and loaded before capture
-            step(rows, [lambda r=r: r.hops(rows, skew, False) for r in ranks])
-            torch.cuda.synchronize()
-            graphs[rows, skew] = [
-                r.capture(lambda r=r: r.hops(rows, skew, False)) for r in ranks
-            ]
+    def on_each(fn):
+        """``fn(rank)`` on every rank's stream, all after what came before."""
+        out = []
+        for r in ranks:
+            with torch.cuda.stream(r.stream):
+                r.stream.wait_stream(main)
+                out.append(fn(r))
+        join()
+        return out
+
+    def step(rows):
+        """Per layer: every rank publishes, then every rank collects. A consumer that
+        polls for a peer holds the SMs the peer's GEMM needs, so none starts early."""
+        out = []
+        for layer in range(args.layers):
+
+            def publish(r, layer=layer):
+                a = r.inputs[rows][layer]
+                return r.runner.publish_wo_b(r.linears[layer], r.quantized(a))
+
+            partials = on_each(publish)
+
+            def collect(r, layer=layer, partials=partials):
+                a = r.inputs[rows][layer]
+                return r.runner.hop_a(
+                    partials[r.rank], a.residual, a.post, a.comb, a.pre, a.norm, EPS
+                )
+
+            out.append((partials, on_each(collect)))
+        return out
+
     tally = Tally()
 
-    def check(rows, skew):
-        outs = [g[1] for g in graphs[rows, skew]]
-        for layer in range(args.layers):
-            inputs = [r.inputs[rows][layer] for r in ranks]
-            want_a = torch_boundary([o[layer][0] for o in outs], inputs[0])
-            want_b = torch_boundary([a.shared for a in inputs], inputs[0])
-            for o in outs:
-                tally.add(o[layer][1], want_a)
-                tally.add(o[layer][2], want_b)
+    def check(rows, out):
+        for layer, (partials, got) in enumerate(out):
+            a = ranks[0].inputs[rows][layer]
+            want = torch_boundary(partials, a)
+            for streams, normed in got:
+                tally.add((streams, normed), (want, torch_norm(streams, a)))
 
-    keys = list(graphs)
+    graphs = {}
+    for rows in args.rows:
+        on_each(lambda r, rows=rows: r.load(rows))
+        step(rows)  # eager first: every kernel loaded before capture
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=main):
+            out = step(rows)
+        graphs[rows] = graph, out
+
     start = time.time()
     for replay in range(args.replays):
-        rows, skew = keys[random.randrange(len(keys))]
-        step(rows, [g[0].replay for g in graphs[rows, skew]])
-        check(rows, skew)
+        rows = random.choice(args.rows)
+        on_each(lambda r, rows=rows: r.load(rows))
+        graphs[rows][0].replay()
+        check(rows, graphs[rows][1])
         if replay % 50 == 49:
             torch.cuda.synchronize()
     unequal, wrong = tally.read()
-    print(f"emulate: {args.replays} replays x {2 * args.layers} hops x {TP} ranks, "
-          f"rows {args.rows}, {time.time() - start:.0f} s: {tally.values} values, "
-          f"{unequal} differ, {wrong} wrong", flush=True)  # fmt: skip
+    print(
+        f"emulate: {args.replays} replays x {args.layers} hops x {TP} ranks, rows "
+        f"{args.rows}, {time.time() - start:.0f} s: {tally.values} values, "
+        f"{unequal} differ, {wrong} wrong",
+        flush=True,
+    )
 
-    # negative control: a stale fragment in rank 0's mailbox, its owner late
-    before = wrong
+    # negative control: rank 1's publish is lost and an old fragment is in its slot
     rows = args.rows[-1]
+    on_each(lambda r: r.load(rows))
     hop = runners[0].hop_for(rows)
-    generation = int(hop._stage_state[0])
-    hop._mailbox[generation, 1, 0, :8] = 1e4
-    for r in ranks:
-        with torch.cuda.stream(r.stream):
-            r.stream.wait_stream(main)
-            r.load(rows)
-            if r.rank == 1:
-                torch.cuda._sleep(500 * SLEEP_PER_US)
-            graphs[rows, False][r.rank][0].replay()
-    for r in ranks:
-        main.wait_stream(r.stream)
-    check(rows, False)
-    caught = tally.read()[1] - before
+    a = [r.inputs[rows][0] for r in ranks]
+    partials = on_each(
+        lambda r: r.runner.publish_wo_b(r.linears[0], r.quantized(a[r.rank]))
+    )
+    hop._mailbox[int(hop._stage_state[0]), 1, 0, :8] = 1e2
+    got = on_each(
+        lambda r: r.runner.hop_a(
+            partials[r.rank],
+            a[0].residual,
+            a[0].post,
+            a[0].comb,
+            a[0].pre,
+            a[0].norm,
+            EPS,
+        )
+    )
+    tally.add(got[0], (torch_boundary(partials, a[0]), torch_norm(got[0][0], a[0])))
+    caught = tally.read()[1] - wrong
     print(f"emulate control: a planted stale fragment gives {caught} wrong values")
-    return wrong > 0 or caught == 0
+    return wrong > 0 or unequal > tally.values * 1e-3 or caught == 0
 
 
 # ------------------------------------------------------------------------- four GPUs
@@ -369,12 +404,12 @@ def parity(args, coord, comm, rank, me):
     for rows in args.rows:
         for skew in (False, True):
             me.load(rows)
-            out = me.hops(rows, skew, True)
+            out = me.hops(rows, skew)
             for a, o in zip(me.inputs[rows], out):
                 stock_hops(comm, a, o[0])
             torch.cuda.synchronize()
             dist.barrier(group=coord.cpu_group)
-            graph, out = me.capture(lambda: me.hops(rows, skew, True))
+            graph, out = me.capture(lambda: me.hops(rows, skew))
             reference, want = me.capture(
                 lambda: [
                     stock_hops(comm, a, o[0]) for a, o in zip(me.inputs[rows], out)
@@ -387,9 +422,12 @@ def parity(args, coord, comm, rank, me):
     def check(key):
         _, out, reference, want = graphs[key]
         reference.replay()
-        for (_, hop_a, hop_b), (want_a, want_b) in zip(out, want):
-            tallies[key[0]][0].add(hop_a, want_a)
-            tallies[key[0]][1].add(hop_b, want_b)
+        hops = zip(me.inputs[key[0]], out, want)
+        for a, (_, hop_a, hop_b), wanted in hops:
+            for tally, got, (streams, _) in zip(
+                tallies[key[0]], (hop_a, hop_b), wanted
+            ):
+                tally.add(got, (streams, torch_norm(got[0], a)))
 
     replays = {rows: 0 for rows in args.rows}
     for step in range(args.replays // 2):

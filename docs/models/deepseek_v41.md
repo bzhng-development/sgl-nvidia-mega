@@ -110,7 +110,7 @@ Opt-in slots (run only when listed):
 | `lm_head_pinned_tactic` | untuned tactics | Both low-M LM heads on one fixed tactic per row count | Measurement aid |
 | `draft_lm_head_mxfp8` | **measurement only** | With `draft_lm_head`: the draft's LM head on the MXFP8 copy | The checkpoint ships one BF16 `head.weight` shared by the target and the draft, and InferenceX's review rules forbid a draft head below the checkpoint's precision (`plan.MEASUREMENT_ONLY_SLOTS`) |
 | `hop_b_cap16` | bitwise | Hop B's row tiles at 9-16 rows only | No served gain shown (`+16 us` on the batch-1 verify graph) |
-| `hop_a_wide` | **numerics change** | With `hop_a_batch2`: hop A at 17-48 rows (batch 3-8). `wo_b`'s publishing GEMM holds the whole step in one row tile per CTA and stores into the wide mailbox `hop_b_wide` uses; the split-K additions run in another order than SGLang's `wo_b` | Not measured in serving yet |
+| `hop_a_wide` | **numerics change** | With `hop_a_batch2`: hop A at 17-48 rows (batch 3-8). `wo_b`'s publishing GEMM holds the whole step in one row tile per CTA and stores into the wide mailbox `hop_b_wide` uses; `wo_b`'s rows are SGLang's bit for bit, the all-reduce + mHC consumer rounds a few values in 10^5 differently | Not measured in serving yet |
 | `aux_mean_wide` | bitwise | With `aux_mean_stats`: the capture means stay on the mHC stats stream at 17-48 rows | Not measured in serving yet |
 | `gate_router_wide` | **numerics change** | With `moe`: SGLang's router GEMM on its tensor-core kernel at 17-48 rows, where SGLang switches to cuBLAS past 16; it starts under the hop before it and the top-k under its tail | Not measured in serving yet |
 

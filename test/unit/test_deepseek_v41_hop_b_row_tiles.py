@@ -286,3 +286,12 @@ def test_the_publisher_takes_only_the_scale_layout_its_tile_reads(monkeypatch, r
         assert publisher.prepare(linear, short) is None
     else:
         assert taken == [False, False]
+
+
+def test_the_wide_tactics_keep_wo_b_bitwise():
+    """No split-K, pinned or not: its partial sums round differently from the stock GEMM."""
+    from sgl_nvidia_mega.deepseek_v41.sm103 import wo_b_publish
+
+    for tile in wo_b_publish.WIDE_CTA_ROWS:
+        assert wo_b_publish.wide_tactic(103, HIDDEN, 2048, tile)[3] == 1
+    assert wo_b_publish.wide_tactic(103, HIDDEN, 512, 48) == (128, 4, 1, 1)
