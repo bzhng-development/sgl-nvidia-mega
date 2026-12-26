@@ -72,6 +72,7 @@ FLASHINFER_LL_GEMM = "gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py"
 FLASHINFER_LL_GEMM_SHA256 = frozenset(
     {
         "340e7ddc73a755b0a013e049a57e992e16a7d3d1f51bdeb45d0ceb9f86c502c2",  # 0.7.6.post1
+        "0fee5d5c0878503b28508f5b499f0c92752c084a814e3d5b9608a4531417f021",  # 0.7.8 ToT (658993a22: sync_warp + 16B sfa align)
     }
 )
 
