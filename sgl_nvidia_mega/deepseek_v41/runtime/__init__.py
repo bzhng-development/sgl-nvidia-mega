@@ -99,6 +99,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "shared_ll",
         "hc_prenorm",
         "hop_b_wide",
+        "hop_a_wide",
         "swapab_h8",
         "wo_a_g1",
         "target_lm_head",
@@ -216,7 +217,11 @@ DRAFT_SLOTS = frozenset(
 )
 # Slots that run only when listed (OPT_IN_SLOTS), and what the others do (draft_embed: the
 # draft's tokens from the target's gathered table; hop_b_cap16: hop_b_wide's row tiles at 9-16 rows only, no 48-row
-# mailbox, which measured +16 us on the batch-1 verify graph; target_lm_head: the
+# mailbox, which measured +16 us on the batch-1 verify graph; hop_a_wide: hop A at 17-48
+# rows, wo_b's publishing GEMM on one tall row tile per CTA (sm103/wo_b_publish.py) into the
+# wide mailbox hop B's 17-48 rows use, in place of SGLang's wo_b and its all-reduce + mHC
+# kernel, a numerics change (split-K summation order); aux_mean_wide: aux_mean_stats at
+# 17-48 rows too (bitwise); target_lm_head: the
 # target's LM head on FlashInfer's low-M kernel at 1-8 rows, not bitwise; hop_b_quad_trigger:
 # hop B's finalize-publish lets the consumer launch right after its own wait, not at its end;
 # lm_head_pinned_tactic: the low-M LM heads on one fixed tactic per row count, untuned;
@@ -341,6 +346,8 @@ DRAFT_SLOTS = frozenset(
 OPT_IN_SLOTS = (
     "gemm2_k128_wide",
     "hop_b_cap16",
+    "hop_a_wide",
+    "aux_mean_wide",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
 )
@@ -429,6 +436,8 @@ def slot_reasons() -> list[str]:
         ("router_2stage_quant", "gate_route_early"),
         ("router_2stage_quant", "gate_route_quant"),
         ("hop_a_batch2", "hop_a"),
+        ("hop_a_wide", "hop_a_batch2"),
+        ("aux_mean_wide", "aux_mean_stats"),
         ("attn_qkv_a", "attn"),
         ("attn_indexer", "attn"),
         ("attn_indexer_narrow", "attn_indexer"),
@@ -724,6 +733,7 @@ def build(model, ctx):
     facts = slot_plan.Facts(
         hop_a=hop is not None,
         hop_a_reason=getattr(bound["boundary"], "hop_a_reason", ""),
+        hop_a_wide="hop_a_wide" in SLOTS,
         routed=bool(getattr(bound["moe"], "slots", None)),
         embed=table is not None,
         engram_prefetch=engram.prefetch is not None,
@@ -749,7 +759,11 @@ def build(model, ctx):
         "hc_coeff_fused": bound["boundary"].prenorm and bool(prenorm.fused()),
         "early_trigger": "early_trigger" in SLOTS and facts.hop_a,
         "hop_a_batch2": any(
-            s.hop_a and w > slot_plan.HOP_A_BATCH1_ROWS for w, s in slots.items()
+            s.hop_a and slot_plan.HOP_A_BATCH1_ROWS < w <= slot_plan.HOP_A_MAX_ROWS
+            for w, s in slots.items()
+        ),
+        "hop_a_wide": any(
+            s.hop_a and w > slot_plan.HOP_A_MAX_ROWS for w, s in slots.items()
         ),
         "hop_b_start_trigger": "hop_b_start_trigger" in SLOTS
         and bound["boundary"].hop_b,
@@ -770,6 +784,7 @@ def build(model, ctx):
         and any(w <= SWAPAB_MAX_ROWS for w in pctx.widths)
         and any(a.swapab and a.low_ratio for a in bound["attention"].values()),
         "aux_mean_stats": "aux_mean_stats" in SLOTS,
+        "aux_mean_wide": "aux_mean_wide" in SLOTS,
         # built when the fast top-k serves a width past the default rows
         "gate_wide": any(
             s.fast_gate and w not in slot_plan.FAST_GATE_ROWS for w, s in slots.items()

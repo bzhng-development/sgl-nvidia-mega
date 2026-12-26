@@ -61,8 +61,12 @@ consumer (``AllReduceMHC.mark_published``). The consumer is unchanged, so its
 outputs are bit-identical to the unfused path's.
 
 GEMM structure. The kernel computes ``C[n, m] = sum_k W[n, k] x[m, k]`` with the
-weight as operand A (128 output columns per CTA, ``N / 128`` CTAs) and the at
-most 8 activation rows as operand B. With split-K ``S`` (the tactic's last
+weight as operand A (128 output columns per CTA, ``N / 128`` CTAs) and the
+activation rows as operand B, ``cta_n`` rows per CTA: 8 up to 16 rows (past 8 on
+row-tile scales), and with slot ``hop_a_wide`` one tile of 24, 32 or 48 rows that
+holds the whole step at 17 to 48. One row tile means one 128-row scale atom, so the
+wide kernels read FlashInfer's plain 128x4 scales, and the grid stays ``N / 128``
+times split-K CTAs at every width. With split-K ``S`` (the tactic's last
 field), the ``S`` CTAs of a cluster each multiply a K slice, exchange FP32
 partials through distributed shared memory and each reduce ``1 / S`` of the
 register elements. The epilogue's TMEM load is 16x256b for this BF16 output
@@ -78,6 +82,15 @@ publish kernel reads it after its own grid wait; the previous consumer wrote it.
 The consumer, launched as the GEMM's programmatic dependent, reads
 ``stage_state[1]`` only after its grid wait, that is, after the whole GEMM grid
 and its stores completed.
+
+Reuse of a generation. Hop ``n + 3`` writes the slots of hop ``n``. A peer publishes
+hop ``n + 3`` only after its own consumer of ``n + 2`` completed, which needed this
+rank's publish of ``n + 2``, which this rank issues only after its consumer of ``n``
+completed and reset those slots to the sentinel. So a peer's store cannot land in a slot
+before its reset, provided that every hop of a mailbox runs on one stream in order and
+that every programmatic dependent waits for its prerequisite grid. The wide mailbox
+keeps both: hop A and hop B of 17 to 48 rows alternate on the main stream, and a row
+count always selects the same mailbox (``Runner.hop_for``).
 
 Addresses. The mailbox multicast address, the stage-state address, the rank,
 the TP size, the mailbox capacity and the hidden size are compile-time
@@ -101,6 +114,7 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import make_fake_stream, make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import PipelineUserType, make_pipeline_state
+from flashinfer.cute_dsl.fp4_common import get_ptr_as_int64
 from flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm import (
     LowLatencyBlockscaledGemmKernel,
     WorkTileInfo,
@@ -114,6 +128,7 @@ from sgl_nvidia_mega.common.sync import (
     sanitize_negative_zero_u32x4,
     shuffle_sync_idx_u32,
     stmc_bf16x8,
+    store_global_u32x4,
 )
 
 from .all_reduce_mhc import ACTIVE_STAGE, NEXT_STAGE, AllReduceMHC
@@ -453,6 +468,210 @@ class PublishingLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel)
             _store_u32_at(Int64(self.stage_state + ACTIVE_STAGE * 4), stage)
 
 
+@dsl_user_op
+def _st_async_peer_f32x4(
+    slot: cute.Pointer, values, barrier: cute.Pointer, peer: Int32, *, loc=None, ip=None
+) -> None:
+    """Four values into the 16-byte aligned ``slot`` of cluster CTA ``peer``, completing
+    16 bytes on that CTA's ``barrier`` (both given as this CTA's own shared addresses)."""
+    _asm(
+        None,
+        [
+            slot.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            barrier.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            peer.ir_value(loc=loc, ip=ip),
+            *(v.ir_value(loc=loc, ip=ip) for v in values),
+        ],
+        "{ .reg .b32 dst, bar; mapa.shared::cluster.u32 dst, $0, $2; "
+        "mapa.shared::cluster.u32 bar, $1, $2; "
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 "
+        "[dst], {$3, $4, $5, $6}, [bar]; }",
+        "r,r,r,f,f,f,f,~{memory}",
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _select_u32(mask: Uint32, a: Uint32, b: Uint32) -> Uint32:
+    """``a`` where ``mask`` is all ones, ``b`` where it is zero."""
+    return (a & mask) | (b & (mask ^ Uint32(0xFFFFFFFF)))
+
+
+class TallPublishingGemmKernel(PublishingLowLatencyBlockscaledGemmKernel):
+    """The publishing GEMM for a tall row tile (``cta_n`` a multiple of 8, 16 to 48).
+
+    A thread holds one output column of every row of the tile. The 8-row epilogue packs
+    a store per row with four shuffles and stores C value by value, which at 48 rows
+    costs more than the GEMM. This one transposes 8 rows by 8 lanes at a time (three
+    butterfly rounds of packed BF16 pairs, eight shuffles), after which each lane holds
+    eight consecutive columns of one row: one multicast and one store of C, 16 bytes
+    each. The values, the split-K order of additions and the ordering are the base's.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if self.cta_n % 8 or (self.cta_n // self.split_k) % 8:
+            raise ValueError("a split-K shard must be whole blocks of 8 rows")
+        if self.use_scale or self.use_bias:
+            raise ValueError("the tall epilogue takes no scale or bias")
+
+    @cute.jit
+    def publish_block(
+        self,
+        values: cute.Tensor,
+        first: cutlass.Constexpr[int],
+        column: Int32,
+        rows: Int32,
+        output: Int64,
+        stage: Uint32,
+    ) -> None:
+        """Rows ``first`` .. ``first + 7`` of the tile (register elements of the same
+        index); ``column`` is this lane's output column. Every lane of a warp calls it."""
+        lane = cute.arch.lane_idx()
+        bit0 = Uint32(0) - Uint32(lane & Int32(1))
+        bit1 = Uint32(0) - Uint32((lane >> Int32(1)) & Int32(1))
+        bit2 = Uint32(0) - Uint32((lane >> Int32(2)) & Int32(1))
+        low, high = Uint32(0x0000FFFF), Uint32(0xFFFF0000)
+
+        # x[w]: columns (c, c + 1) of row 2w + bit0
+        x = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
+        for w in cutlass.range_constexpr(4):
+            word = f32_to_bf16_bits(values[first + 2 * w]) | (
+                f32_to_bf16_bits(values[first + 2 * w + 1]) << Uint32(16)
+            )
+            other = shuffle_sync_idx_u32(word, lane ^ Int32(1))
+            x[w] = _select_u32(
+                bit0,
+                (other >> Uint32(16)) | (word & high),
+                (word & low) | (other << Uint32(16)),
+            )
+        # y[2a], y[2a + 1]: four columns of row 4a + 2 * bit1 + bit0
+        y = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
+        for a in cutlass.range_constexpr(2):
+            sent = _select_u32(bit1, x[2 * a], x[2 * a + 1])
+            other = shuffle_sync_idx_u32(sent, lane ^ Int32(2))
+            y[2 * a] = _select_u32(bit1, other, x[2 * a])
+            y[2 * a + 1] = _select_u32(bit1, x[2 * a + 1], other)
+        # packed: eight columns of row lane % 8
+        packed = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
+        for i in cutlass.range_constexpr(2):
+            sent = _select_u32(bit2, y[i], y[2 + i])
+            other = shuffle_sync_idx_u32(sent, lane ^ Int32(4))
+            packed[i] = _select_u32(bit2, other, y[i])
+            packed[2 + i] = _select_u32(bit2, y[2 + i], other)
+
+        row = Int32(first) + (lane & Int32(7))
+        if row < rows:
+            offset = Int64(row) * self.hidden + Int64(column & Int32(-8))
+            store_global_u32x4(output + offset * 2, packed)
+            clean = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
+            clean.store(sanitize_negative_zero_u32x4(packed))
+            slot = (Int64(stage) * self.tp + self.rank) * self.capacity_m * self.hidden
+            stmc_bf16x8(Int64(self.mailbox_multicast) + (slot + offset) * 2, clean)
+
+    @cute.jit
+    def epilog_warp(
+        self,
+        tma_epilog_full_bar,
+        mma_epilog_full_bar,
+        tmem_alloc_result_bar,
+        tiled_mma: cute.TiledMma,
+        mC_mnl: cute.Tensor,
+        mScale: Optional[cute.Tensor],  # noqa: UP045 (as the base class)
+        mBias_mnl: Optional[cute.Tensor],  # noqa: UP045
+        tmem_base_smem_ptr,
+        mailbox_mbar,
+        dsmem_mailbox_ptr,
+        epi_tid: cutlass.Int32,
+        mma_tile_coord_v: cutlass.Int32,
+        work_tile_info: WorkTileInfo,
+        split_rank: cutlass.Int32,
+        k_tile_count: cutlass.Int32,
+    ):
+        """The base epilogue on one tall row tile: reduce split-K, then publish and
+        store C by blocks of eight rows."""
+        acc_shape = tiled_mma.partition_shape_C((self.cta_m, self.cta_n))
+        tCtAcc_fake = tiled_mma.make_fragment_C(acc_shape)
+
+        cute.arch.mbarrier_arrive(tmem_alloc_result_bar)
+        cute.arch.mbarrier_wait(tmem_alloc_result_bar, 0)
+        tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_smem_ptr)
+        tCtAcc = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
+
+        # 32x32b: thread t holds output column t of the tile, register i its row i
+        tiled_copy_t2r = tcgen05.make_tmem_copy(
+            cute.make_copy_atom(
+                tcgen05.Ld32x32bOp(tcgen05.Repetition(8)), self.acc_dtype
+            ),
+            tCtAcc[((None, None), 0, 0)],
+        )
+        tDtAcc = tiled_copy_t2r.get_slice(epi_tid).partition_S(
+            tCtAcc[((None, None), 0, 0)]
+        )
+        loaded = cute.make_rmem_tensor(tDtAcc.shape, self.acc_dtype)
+
+        mma_epilog_state = make_pipeline_state(PipelineUserType.Consumer, 1)
+        cute.arch.mbarrier_wait(
+            mma_epilog_full_bar + mma_epilog_state.index, mma_epilog_state.phase
+        )
+        # after the MMA, hence after the B-load warp's grid wait (see the base class)
+        stage = _load_volatile_u32_at(Int64(self.stage_state + NEXT_STAGE * 4))
+
+        cute.copy(tiled_copy_t2r, tDtAcc, loaded)
+        cute.arch.fence_view_async_tmem_load()
+        fi_ll_gemm._tcgen05_fence(before=True)
+        cute.arch.mbarrier_arrive(tmem_alloc_result_bar)
+
+        rows = Int32(cute.size(mC_mnl, mode=[1]))
+        column = work_tile_info.M_idx * Int32(self.cta_m) + epi_tid
+        output = Int64(get_ptr_as_int64(mC_mnl, Int32(0)))
+        if cutlass.const_expr(self.split_k == 1):
+            for first in cutlass.range_constexpr(0, self.cta_n, 8):
+                if Int32(first) < rows:
+                    self.publish_block(loaded, first, column, rows, output, stage)
+        else:
+            shard = self._shard_elems_per_thread
+            if epi_tid == 0:
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    mailbox_mbar, self._mailbox_tx_total
+                )
+            # the rank is known per branch, so every register index is static
+            for mine in cutlass.range_constexpr(self.split_k):
+                if split_rank == Int32(mine):
+                    # peer p's slot of sender s: [s less p][thread][row of p's shard]
+                    for peer in cutlass.range_constexpr(self.split_k):
+                        if cutlass.const_expr(peer != mine):
+                            sender = mine - (1 if mine > peer else 0)
+                            base = Int32(sender * 128 * shard) + epi_tid * Int32(shard)
+                            for i in cutlass.range_constexpr(0, shard, 4):
+                                _st_async_peer_f32x4(
+                                    dsmem_mailbox_ptr + base + Int32(i),
+                                    [loaded[peer * shard + i + j] for j in range(4)],
+                                    mailbox_mbar,
+                                    Int32(peer),
+                                )
+                    fi_cute_utils.mbarrier_wait_acquire_cluster(mailbox_mbar, Int32(0))
+                    for sender in cutlass.range_constexpr(self.split_k - 1):
+                        base = Int32(sender * 128 * shard) + epi_tid * Int32(shard)
+                        for i in cutlass.range_constexpr(shard):
+                            value = (dsmem_mailbox_ptr + base + Int32(i)).load()
+                            loaded[mine * shard + i] = loaded[mine * shard + i] + value
+                    for first in cutlass.range_constexpr(
+                        mine * shard, (mine + 1) * shard, 8
+                    ):
+                        if Int32(first) < rows:
+                            self.publish_block(
+                                loaded, first, column, rows, output, stage
+                            )
+
+        # hand the generation to the consumer, once per grid
+        bidx, bidy, bidz = cute.arch.block_idx()
+        if bidx == 0 and bidy == 0 and bidz == 0 and epi_tid == 0:
+            _store_u32_at(Int64(self.stage_state + ACTIVE_STAGE * 4), stage)
+
+
 def _gmem_ptr(dtype, address: int, align: int):
     return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=align)
 
@@ -472,11 +691,11 @@ class PublishingMxfp8Linear:
         self._tactics: dict[int, Tactic] = {}
 
     def supports(self, linear: torch.nn.Module, num_tokens: int) -> bool:
-        """Whether ``linear`` on ``num_tokens`` rows runs the publishing GEMM (past 8
+        """Whether ``linear`` on ``num_tokens`` rows runs the publishing GEMM (9 to 16
         rows only on row-tile scales, see ``prepare``)."""
         return (
             _is_low_latency_linear(linear)
-            and 0 < num_tokens <= ROW_TILE_MAX_ROWS
+            and 0 < num_tokens <= WIDE_MAX_ROWS
             and num_tokens <= self.all_reduce.capacity
             and linear.weight.shape[0] == self.all_reduce.hidden_size
         )
@@ -484,20 +703,30 @@ class PublishingMxfp8Linear:
     def prepare(self, linear: torch.nn.Module, x) -> Optional[tuple]:
         """The low-latency backend's operands for ``linear(x)``, as
         FlashInfer's ``mm_mxfp8`` forms them, or None when it would not
-        take that backend. ``x`` is BF16 or an ``(e4m3, swizzled scales)`` pair; past 8
-        rows only a ``mxfp8_ll.RowTileMxfp8`` pair, whose scales the kernel reads per
-        8-row tile (a 128x4 pair or BF16 there stays on the linear's own path)."""
+        take that backend. ``x`` is BF16 or an ``(e4m3, swizzled scales)`` pair. The
+        scales must be the layout the kernel of that row count reads: at 9 to 16 rows
+        only a ``mxfp8_ll.RowTileMxfp8`` pair (one set per 8-row tile; a 128x4 pair or
+        BF16 there stays on the linear's own path), at every other row count only
+        the plain 128x4 one."""
         from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
 
         if not _is_low_latency_linear(linear):
             return None
         n, k = linear.weight.shape
         rows = (x[0] if isinstance(x, tuple) else x).shape[0]
-        if rows > _LOW_LATENCY_MAX_ROWS and not (
-            isinstance(x, mxfp8_ll.RowTileMxfp8)
-            and x.scale.numel() >= mxfp8_ll.scale_bytes(rows, k)
-        ):
-            return None
+        if _LOW_LATENCY_MAX_ROWS < rows <= ROW_TILE_MAX_ROWS:
+            if not (
+                isinstance(x, mxfp8_ll.RowTileMxfp8)
+                and x.scale.numel() >= mxfp8_ll.scale_bytes(rows, k)
+            ):
+                return None
+        elif rows > ROW_TILE_MAX_ROWS and isinstance(x, tuple):
+            # one 128-row scale atom holds the whole tile
+            if (
+                isinstance(x, mxfp8_ll.RowTileMxfp8)
+                or x[1].numel() * x[1].element_size() < k // 128 * 512
+            ):
+                return None
         if isinstance(x, tuple):
             a, a_scale = x[0].view(-1, k), x[1].reshape(-1)
             input_shape = x[0].shape
@@ -525,9 +754,11 @@ class PublishingMxfp8Linear:
         prepared: tuple,
         *,
         tactic: Tactic | None = None,
+        cta_n: int | None = None,
     ) -> torch.Tensor:
         """``linear(x)`` for operands from ``prepare``, published into
-        ``all_reduce``'s mailbox; the next ``all_reduce`` call reduces it."""
+        ``all_reduce``'s mailbox; the next ``all_reduce`` call reduces it. ``tactic``
+        and ``cta_n`` override the kernel ``precompile`` chose (tests, sweeps)."""
         a, a_scale, input_shape = prepared
         weight = linear.weight
         weight_scale = linear.weight_scale_inv_swizzled.reshape(-1)
@@ -536,7 +767,7 @@ class PublishingMxfp8Linear:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
         if tactic is None:
             tactic = self._tactics[m]
-        compiled = self._compile(tactic, torch.bfloat16, a.device)
+        compiled = self._compile(tactic, torch.bfloat16, a.device, cta_n or cta_rows(m))
         compiled(
             _gmem_ptr(cutlass.Float8E4M3FN, weight.data_ptr(), 16),
             _gmem_ptr(cutlass.Float8E8M0FNU, weight_scale.data_ptr(), 32),
@@ -562,13 +793,18 @@ class PublishingMxfp8Linear:
         n, k = weight.shape
         device = weight.device
         if num_tokens > _LOW_LATENCY_MAX_ROWS:
-            # FlashInfer's runner offers no tactic past 8 rows: the row bucket's pin
+            # FlashInfer's runner offers no tactic past 8 rows: the row bucket's pin,
+            # or the wide tile's
             major, minor = torch.cuda.get_device_capability(device)
-            tactic = mxfp8_ll.select_tactic(
-                major * 10 + minor, n, k, mxfp8_ll.row_bucket(num_tokens)
+            tactic = (
+                mxfp8_ll.select_tactic(
+                    major * 10 + minor, n, k, mxfp8_ll.row_bucket(num_tokens)
+                )
+                if num_tokens <= ROW_TILE_MAX_ROWS
+                else wide_tactic(major * 10 + minor, n, k, cta_rows(num_tokens))
             )
             self._tactics[num_tokens] = tactic
-            self._compile(tactic, torch.bfloat16, device)
+            self._compile(tactic, torch.bfloat16, device, cta_rows(num_tokens))
             return
         a, a_scale = mxfp8_ll.quantize(
             torch.zeros((num_tokens, k), dtype=torch.bfloat16, device=device)
@@ -584,17 +820,29 @@ class PublishingMxfp8Linear:
         self._tactics[num_tokens] = tactic
         self._compile(tactic, torch.bfloat16, device)
 
-    def _compile(self, tactic: Tactic, out_dtype: torch.dtype, device: torch.device):
-        """The publishing kernel of ``tactic``, compiled once per device."""
+    def _compile(
+        self,
+        tactic: Tactic,
+        out_dtype: torch.dtype,
+        device: torch.device,
+        cta_n: int = 8,
+    ):
+        """The publishing kernel of ``tactic`` with ``cta_n`` activation rows per CTA,
+        compiled once per device."""
         assert out_dtype == torch.bfloat16
-        key = (tuple(tactic), device.index)
+        key = (tuple(tactic), device.index, cta_n)
         compiled = self._compiled.get(key)
         if compiled is not None:
             return compiled
         cta_k, ab_stages, sfb_tmem_stages, split_k = tactic
         all_reduce = self.all_reduce
         multicast, stage_state = all_reduce.publish_target()
-        gemm = PublishingLowLatencyBlockscaledGemmKernel(
+        kernel_cls = (
+            PublishingLowLatencyBlockscaledGemmKernel
+            if cta_n == 8
+            else TallPublishingGemmKernel
+        )
+        gemm = kernel_cls(
             mailbox_multicast=multicast,
             stage_state=stage_state,
             tp=all_reduce.tp,
@@ -602,7 +850,7 @@ class PublishingMxfp8Linear:
             capacity_m=all_reduce.capacity,
             hidden=all_reduce.hidden_size,
             acc_dtype=cutlass.Float32,
-            mma_tiler_mnk=(128, 8, cta_k),
+            mma_tiler_mnk=(128, cta_n, cta_k),
             num_ab_stage=ab_stages,
             num_sfb_tmem_stage=sfb_tmem_stages,
             sf_vec_size=32,
@@ -619,7 +867,7 @@ class PublishingMxfp8Linear:
                 _gmem_ptr(cutlass.BFloat16, 16, 16),
                 None,
                 None,
-                tuple(Int32(v) for v in (128, 8, cta_k, 1)),
+                tuple(Int32(v) for v in (128, cta_n, cta_k, 1)),
                 make_fake_stream(),
             )
         self._compiled[key] = compiled
@@ -630,6 +878,26 @@ class PublishingMxfp8Linear:
 # kernel itself takes more on row-tile scales (mxfp8_ll), which hop A publishes up to
 _LOW_LATENCY_MAX_ROWS = 8
 ROW_TILE_MAX_ROWS = 16
+# slot hop_a_wide: one CTA row tile holds every row of a 17-48 row step
+WIDE_CTA_ROWS = (24, 32, 48)
+WIDE_MAX_ROWS = WIDE_CTA_ROWS[-1]
+
+# (sm version, N, K, rows per CTA) -> tactic; benchmark/bench_deepseek_v41_hop_a_wide.py
+_WIDE_TACTICS: dict[tuple[int, int, int, int], Tactic] = {}
+
+
+def cta_rows(rows: int) -> int:
+    """The activation rows per CTA (the MMA's N tile) at ``rows`` rows."""
+    if rows <= ROW_TILE_MAX_ROWS:
+        return 8
+    return next(tile for tile in WIDE_CTA_ROWS if rows <= tile)
+
+
+def wide_tactic(sm_version: int, n: int, k: int, cta_n: int) -> Tactic:
+    """The tactic of a ``cta_n``-row wide tile: the measured one for the shape, else one
+    without split-K, whose sums are the stock GEMM's."""
+    pinned = _WIDE_TACTICS.get((sm_version, n, k, cta_n))
+    return pinned or (128, min(8, k // 128), 1, 1)
 
 
 def _is_low_latency_linear(linear: torch.nn.Module) -> bool:
@@ -677,4 +945,8 @@ def _selected_tactic(
     return pinned if pinned in tactics else tactics[0]
 
 
-__all__ = ["PublishingLowLatencyBlockscaledGemmKernel", "PublishingMxfp8Linear"]
+__all__ = [
+    "PublishingLowLatencyBlockscaledGemmKernel",
+    "PublishingMxfp8Linear",
+    "TallPublishingGemmKernel",
+]

@@ -422,8 +422,10 @@ class AttentionStep:
 
 
 def _publish_row_tiles(rows: int, publish) -> bool:
-    """Whether wo_a writes row-tile scales: hop A's publishing wo_b reads them past 8
-    rows (SGLang's wo_b, its fallback, cannot: ``ops.wo_b`` refuses them)."""
+    """Whether wo_a writes row-tile scales: hop A's publishing wo_b reads them at 9-16
+    rows (SGLang's wo_b, its fallback, cannot: ``ops.wo_b`` refuses them). Slot
+    hop_a_wide's 17-48 rows are one CTA row tile, whose scales are the plain 128x4."""
+    from sgl_nvidia_mega.deepseek_v41 import plan as slot_plan
     from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
 
-    return publish is not None and rows > mxfp8_ll.MAX_ROWS
+    return publish is not None and mxfp8_ll.MAX_ROWS < rows <= slot_plan.HOP_A_MAX_ROWS

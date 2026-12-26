@@ -39,6 +39,8 @@ class Runner:
         self.hop: Optional[all_reduce_mhc.AllReduceMHC] = None
         self.hop_wide: Optional[all_reduce_mhc.AllReduceMHC] = None
         self.publisher: Optional[PublishingMxfp8Linear] = None
+        # slot hop_a_wide: the publishing GEMM bound to the wide mailbox's addresses
+        self.publisher_wide: Optional[PublishingMxfp8Linear] = None
         # slot wo_b_publish_split: muLLM's split-K wo_b + publish, per layer's wo_b
         self.split: Optional[SplitPublisher] = None
         self.moe: dict[int, RoutedExpertGemm] = {}
@@ -52,9 +54,9 @@ class Runner:
         hidden: int,
         hc_mult: int,
         top_k: int,
-        hop_a_rows: int,
+        capacity: int,
         deadline_s: float,
-        hop_b_wide_rows: int = 0,
+        wide_capacity: int = 0,
         hop_b: bool = False,
         early_trigger: bool = False,
         hop_b_start_trigger: bool = False,
@@ -65,13 +67,15 @@ class Runner:
         final_collapse: bool = False,
     ) -> None:
         """The Lamport mailbox (collective over ``group``) and the publishing GEMM;
-        with ``hop_b`` also the MoE finalize's quantized and streams-only consumers."""
+        with ``hop_b`` also the MoE finalize's quantized and streams-only consumers.
+        ``wide_capacity`` past ``capacity`` builds a second mailbox and publisher for
+        the hops of more than ``capacity`` rows."""
         # before the consumer compiles: the deadline is a constant of its kernel
         all_reduce_mhc.set_wait_deadline(deadline_s)
         self.hop = all_reduce_mhc.AllReduceMHC(
             hidden_size=hidden,
             hc_mult=hc_mult,
-            max_num_tokens=hop_a_rows,
+            max_num_tokens=capacity,
             top_k=top_k,
             device=self.device,
             group=group,
@@ -85,18 +89,18 @@ class Runner:
             final_collapse=final_collapse,
         )
         self.publisher = PublishingMxfp8Linear(self.hop)
-        # slot hop_b_wide: hop B past hop A's widths on a mailbox of its own, so hop A's
-        # widths keep addressing the small one
+        # slots hop_b_wide / hop_a_wide: the hops past the small mailbox's rows on one of
+        # their own, so batch 1 and 2 keep addressing the small one
         self.hop_wide = (
             all_reduce_mhc.AllReduceMHC(
                 hidden_size=hidden,
                 hc_mult=hc_mult,
-                max_num_tokens=hop_b_wide_rows,
+                max_num_tokens=wide_capacity,
                 top_k=top_k,
                 device=self.device,
                 group=group,
-                quantize_layer_input=True,
-                residual_only=True,
+                quantize_layer_input=hop_b,
+                residual_only=hop_b,
                 early_trigger=early_trigger,
                 hop_b_start_trigger=hop_b_start_trigger,
                 row_tile_layer_input=wide_row_tile_layer_input,
@@ -104,15 +108,22 @@ class Runner:
                 mbarrier_exchange=mbarrier_exchange,
                 final_collapse=final_collapse,
             )
-            if hop_b and hop_b_wide_rows > hop_a_rows
+            if wide_capacity > capacity
             else None
         )
+        if self.hop_wide is not None:
+            self.publisher_wide = PublishingMxfp8Linear(self.hop_wide)
 
     def hop_for(self, rows: int):
-        """The mailbox hop B of ``rows`` rows runs on."""
+        """The mailbox a hop of ``rows`` rows runs on: a hop's producer and consumer
+        both ask here, so they always meet on the same one."""
         if self.hop_wide is not None and rows > self.hop.capacity:
             return self.hop_wide
         return self.hop
+
+    def publisher_for(self, rows: int) -> PublishingMxfp8Linear:
+        """The publishing GEMM that stores into ``hop_for(rows)``'s mailbox."""
+        return self.publisher if self.hop_for(rows) is self.hop else self.publisher_wide
 
     def mailbox_bytes(self) -> int:
         return sum(
@@ -123,9 +134,9 @@ class Runner:
 
     def precompile_publish(self, wo_b, rows: list[int]) -> list[int]:
         """Compile the publishing GEMM for each row count it takes; returns them."""
-        taken = [m for m in rows if self.publisher.supports(wo_b, m)]
+        taken = [m for m in rows if self.publisher_for(m).supports(wo_b, m)]
         for m in taken:
-            self.publisher.precompile(wo_b, m)
+            self.publisher_for(m).precompile(wo_b, m)
         return taken
 
     def add_moe(self, layer_id: int, *, w13, w13_scale, w2, w2_scale, clamp, top_k,
@@ -144,16 +155,17 @@ class Runner:
     def publish_wo_b(self, wo_b, o) -> Optional[torch.Tensor]:
         """wo_b's partial rows for ``o`` (BF16, or an MXFP8 pair), also stored into
         the mailbox; None when the publishing GEMM cannot take them."""
-        prepared = self.publisher.prepare(wo_b, o)
+        rows = (o[0] if isinstance(o, tuple) else o).shape[0]
+        publisher = self.publisher_for(rows)
+        prepared = publisher.prepare(wo_b, o)
         if prepared is None:
             return None
         self._hop_calls += 1
         if self._inject_after is not None and self._hop_calls > self._inject_after:
             # injected fault: leave this rank's mailbox slot empty
-            rows = prepared[0].shape[0]
             out = torch.empty(rows, wo_b.weight.shape[0], dtype=torch.bfloat16,
                               device=self.device)  # fmt: skip
-            self.hop.mark_published(out)
+            self.hop_for(rows).mark_published(out)
             logger.warning(
                 "NVIDIA megakernel: injected hop_a fault on rank %d", self.rank
             )
@@ -162,13 +174,15 @@ class Runner:
             out = self.split(wo_b, o)
             if out is not None:
                 return out
-        return self.publisher(wo_b, prepared)
+        return publisher(wo_b, prepared)
 
     def check_consumed(self) -> None:
         """Raise unless the last published rows were reduced: a publish whose
         consumer never ran leaves the mailbox generation it wrote dirty."""
-        if self.hop._published is not None:
-            self.hop._published = None
+        hops = [h for h in (self.hop, self.hop_wide) if h is not None]
+        if any(h._published is not None for h in hops):
+            for h in hops:
+                h._published = None
             raise RuntimeError(
                 "NVIDIA megakernel: published wo_b rows were not reduced by the hop; "
                 "the attention post did not take the fused reduction"
@@ -177,7 +191,8 @@ class Runner:
     def hop_a(self, partial, residual, post, comb, pre, norm_weight, norm_eps):
         """The Lamport consumer of the published rows: (updated streams, normalized
         next input)."""
-        return self.hop(partial, residual, post, comb, pre, norm_weight, norm_eps)
+        hop = self.hop_for(partial.shape[0])
+        return hop(partial, residual, post, comb, pre, norm_weight, norm_eps)
 
 
 class SplitPublisher:
