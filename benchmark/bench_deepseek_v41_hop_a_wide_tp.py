@@ -36,7 +36,6 @@ from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 from bench_deepseek_v41_hop_a_wide import HC, HIDDEN, K, local_store, make_linear, stock
 
 TOP_K, EPS, TP = 6, 1e-6, 4
@@ -447,6 +446,7 @@ def parity(args, coord, comm, rank, me):
 def timing(args, coord, comm, rank, me):
     import flashinfer
     from sglang.kernels.ops.communication import fused_all_reduce
+    from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
     from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 
     from sgl_nvidia_mega.deepseek_v41.sm103.attention import wo_a
@@ -478,7 +478,10 @@ def timing(args, coord, comm, rank, me):
                 normed = push(comm.obj, partial, *mix, cluster_size=5)[2]
             # past 16 rows SGLang's router is cuBLAS, a full wait; tiny_gemm_bf16 is a
             # programmatic dependent and may start under the hop's tail
-            (tiny_gemm_bf16 if tiny_router else F.linear)(normed, router)
+            if tiny_router:
+                tiny_gemm_bf16(normed, router, out_dtype=torch.float32)
+            else:
+                linear_bf16_fp32(normed, router)
 
     def spans(prof, count):
         """Per replay: us from the aligning all-reduce's end to the last kernel's end."""

@@ -78,6 +78,7 @@ def test_the_numerics_changing_default_slots_are_labelled():
         # not measured in serving yet
         "hop_a_wide",
         "aux_mean_wide",
+        "gate_router_wide",
     ],
 )
 def test_the_remaining_slots_stay_opt_in(slot):
