@@ -139,3 +139,9 @@ sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/projection.py) follows its cutedsl/gemm/s
 (Apache License 2.0, Copyright contributors to the vLLM project), with the layout derived
 from the shard, fail-stop poll deadlines and fenced mailbox re-arms. Each adapted file names
 its origin in its header.
+
+The DeepSeek-V4.1 verify-step attention core (sgl_nvidia_mega/deepseek_v41/sm103/attention/
+verify_core.py and src/verify_core.cu) is derived from vLLM's
+vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla_cute.py at
+f943c94721 (Apache License 2.0, Copyright contributors to the vLLM project); the kernel
+source lists the changes.

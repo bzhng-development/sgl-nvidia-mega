@@ -131,6 +131,7 @@ def build(model, ctx, group) -> dict[int, AttentionStep]:
             q_cluster=q_cluster_on,
             wo_a_fp8="attn_wo_a_fp8" in SLOTS,
             core_lean="attn_core_lean" in SLOTS,
+            verify_core="attn_verify_core" in SLOTS,
         )
         if chain_on:
             ops0 = step_.chain[0]
@@ -162,6 +163,10 @@ def build(model, ctx, group) -> dict[int, AttentionStep]:
                 from sgl_nvidia_mega.deepseek_v41.sm103.attention import core_lean
 
                 core_lean.precompile()
+            if step_.verify_core:
+                from sgl_nvidia_mega.deepseek_v41.sm103.attention import verify_core
+
+                verify_core.precompile()
             kinds[_chain_kind(attn, step_)] += 1
     logger.info(
         "NVIDIA megakernel: attention step in %d layers (%s)%s",
@@ -210,6 +215,10 @@ def _chain_kind(attn, step_: AttentionStep) -> str:
             swapab += " (the sparse range after the wait)"
     if step_.swapab and step_.cluster_merge:
         swapab += " (cluster merge where it applies)"
+    if step_.verify_core:
+        parts.append(
+            f"one-launch core {chain.VERIFY_CORE_MIN_ROWS}-{chain.VERIFY_CORE_MAX_ROWS}"
+        )
     parts.append(swapab)
     parts.append(
         f"fused wo_a 1-48 ({attn.n_local_groups} groups)"
@@ -236,7 +245,7 @@ def head(st) -> None:
 
 def _runs_flashmla(st, view, rows: int, ratio: int) -> bool:
     """Whether ratio ``ratio``'s layers run FlashMLA at ``rows`` rows: neither the
-    chain's swap-AB nor SGLang's takes the ratio's first layer."""
+    chain's cores nor SGLang's swap-AB takes the ratio's first layer."""
     m = st.model
     attn = next(
         (
@@ -252,6 +261,8 @@ def _runs_flashmla(st, view, rows: int, ratio: int) -> bool:
     if step_ is not None and step_.takes_swapab(rows, st.fb, view):
         return False
     if step_ is not None and step_.lean_caches(rows, st.fb, view) is not None:
+        return False
+    if step_ is not None and step_.verify_caches(rows, st.fb, view) is not None:
         return False
     return not sched_ahead.sglang_takes_swapab(attn, view, rows)
 

@@ -288,6 +288,9 @@ NUMERICS = Numerics(
         # fp64 attention over the v41_new bytes it reads, relative RMS
         # (test_deepseek_v41_core_lean.py: 0.0021 to 0.0023 measured)
         "attn.core_lean.rel_fp64": 4e-3,
+        # slot attn_verify_core (a numerics change): the same measure over the V4 rows, per
+        # head, the largest (test/unit/test_deepseek_v41_verify_core.py)
+        "attn.verify_core.rel_fp64": 1e-2,
     },
 )
 

@@ -7,9 +7,12 @@ place of single ops, each launched as a programmatic dependent (PDL) of the last
 - at 1-24 rows the query keeps the 16 local heads (8 at attention TP8, slot
   swapab_h8), unroped, and the swap-AB sparse attention ropes it as it loads it; its
   narrow combine triggers wo_a at entry;
+- at attention TP4 the target's steps of 6-48 rows run a one-launch core instead
+  (slot attn_verify_core), fed by the same unroped query;
 - the fused inverse RoPE + wo_a + MXFP8, which triggers wo_b at entry (1-48 rows; on
   TP8's one local group with slot wo_a_g1).
-At 25-48 rows the attention itself is SGLang's, on the 64-head query."""
+Where neither takes a step of 25-48 rows the attention itself is SGLang's, on the 64-head
+query."""
 
 from __future__ import annotations
 
@@ -23,7 +26,13 @@ from sgl_nvidia_mega.deepseek_v41.attention import ops
 from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
 from sgl_nvidia_mega.deepseek_v41.sm103.attention import core_lean as core_lean_kernel
 from sgl_nvidia_mega.deepseek_v41.sm103.attention import q_cluster as q_cluster_kernel
-from sgl_nvidia_mega.deepseek_v41.sm103.attention import q_norm_gemm, swapab
+from sgl_nvidia_mega.deepseek_v41.sm103.attention import (
+    q_norm_gemm,
+    swapab,
+)
+from sgl_nvidia_mega.deepseek_v41.sm103.attention import (
+    verify_core as verify_core_kernel,
+)
 from sgl_nvidia_mega.deepseek_v41.sm103.attention import wo_a as wo_a_kernel
 from sgl_nvidia_mega.deepseek_v41.sm103.attention.q_norm_quant import rmsnorm_mxfp8
 
@@ -31,6 +40,13 @@ logger = logging.getLogger(__name__)
 
 NORM_QUANT_MAX_ROWS = 48
 SWAPAB_MAX_ROWS = 24  # swap-AB served slower than FlashMLA at 48 rows
+# slot attn_verify_core: the target's verify steps, up to the chain's last width
+VERIFY_CORE_MIN_ROWS = 6
+VERIFY_CORE_MAX_ROWS = NORM_QUANT_MAX_ROWS
+# The widest steps that gather the compressed keys, and the window, before the PDL wait;
+# wider ones run faster gathering after it
+VERIFY_CORE_EARLY_EXTRA_ROWS = 12
+VERIFY_CORE_EARLY_WINDOW_ROWS = 24
 WO_A_MAX_ROWS = wo_a_kernel.MAX_ROWS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -251,6 +267,83 @@ def lean_decode(attn, caches, q, positions, freqs, *, early=False, model="target
         caches,
         attn.softmax_scale,
         early=early,
+    )
+
+
+def verify_core_takes(rows: int, fb, view) -> bool:
+    """Slot attn_verify_core's step conditions (host state every rank shares): a decode
+    or verify step within its row bounds on the paged window cache."""
+    from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
+
+    mode = fb.forward_mode
+    pool = view.kv_pool
+    return (
+        VERIFY_CORE_MIN_ROWS <= rows <= VERIFY_CORE_MAX_ROWS
+        and (mode.is_decode() or mode.is_target_verify())
+        and isinstance(view.metadata.core_attn_metadata, DSV4AttnMetadata)
+        and pool.request_window is None
+        and not pool.uniform_fp8
+    )
+
+
+# slot attn_verify_core: declines by reason, and engaged calls by (kind, rows); the first
+# of each is logged
+_verify_core_declines: set[str] = set()
+verify_core_captures: dict[tuple[str, int], int] = {}
+
+
+def verify_core_caches(attn, view, rows: int):
+    """The layer's caches for slot attn_verify_core, or None where the kernel cannot take
+    this call (logged once per reason)."""
+    caches = verify_core_kernel.Caches(*resolve_caches(attn, view, rows))
+    why = verify_core_kernel.reason(attn.n_local_heads, caches)
+    if why:
+        key = f"ratio {attn.compress_ratio}: {why}"
+        if key not in _verify_core_declines:
+            _verify_core_declines.add(key)
+            logger.info(
+                "NVIDIA megakernel: slot attn_verify_core declines %s (layer %d); "
+                "swap-AB or SGLang's attention runs",
+                key,
+                attn.layer_id,
+            )
+        return None
+    return caches
+
+
+def verify_core_decode(
+    attn, caches, q, positions, freqs, *, kv_before_wait=False, extra_after_wait=False
+):
+    """Slot attn_verify_core: the one-launch core (``sm103/attention/verify_core``) on the
+    unroped 16-head ``q``; ``kv_before_wait`` / ``extra_after_wait`` as ``sparse_decode``,
+    within the row bounds above."""
+    rows = q.shape[0]
+    early_window = kv_before_wait and rows <= VERIFY_CORE_EARLY_WINDOW_ROWS
+    early_extra = (
+        kv_before_wait and not extra_after_wait and rows <= VERIFY_CORE_EARLY_EXTRA_ROWS
+    )
+    if torch.cuda.is_current_stream_capturing():
+        kind = "sparse" if caches.extra is not None else "window"
+        key = (kind, rows)
+        verify_core_captures[key] = verify_core_captures.get(key, 0) + 1
+        if verify_core_captures[key] == 1:
+            logger.info(
+                "NVIDIA megakernel: slot attn_verify_core serves the %s attention at %d "
+                "rows (first layer %d%s)",
+                kind,
+                rows,
+                attn.layer_id,
+                ", window before the PDL wait" if early_window else "",
+            )
+    return verify_core_kernel.verify_core(
+        q,
+        freqs,
+        positions,
+        attn._local_attn_sink(attn.n_local_heads),
+        caches,
+        attn.softmax_scale,
+        early_window=early_window,
+        early_extra=early_extra,
     )
 
 

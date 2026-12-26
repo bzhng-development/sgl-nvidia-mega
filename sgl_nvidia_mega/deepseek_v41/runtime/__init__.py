@@ -72,6 +72,7 @@ DEFAULT_ON_SLOTS = (
     "attn_compressor_fast",
     "engram_gate_fuse",
     "draft_lm_head_bf16",
+    "attn_verify_core",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -113,6 +114,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "moe_balanced",
         "attn_compressor_fast",
         "engram_gate_fuse",
+        "attn_verify_core",
     }
 )
 # The kernel slots this package ships; with the megakernel on, all of them run. The
@@ -279,6 +281,10 @@ DRAFT_SLOTS = frozenset(
 # place of swap-AB + combine, target and draft, on SGLang's v41_new KV layout
 # (SGLANG_DSV4_KV_LAYOUT=v41_new; swap-AB reads only the V4 layout), a numerics change:
 # the V4.1 KV encodings, P in BF16, muLLM's split and merge order;
+# attn_verify_core: at attention TP4 (16 local heads), the target's attention at 6-48 rows
+# in one launch, a cluster of 5 CTAs a row, in place of swap-AB + combine or SGLang's
+# attention (sm103/attention/verify_core.py, derived from vLLM), a numerics change: P is
+# BF16 and the scores add up in another order;
 # markov_tail: the Markov chain's kernel also advances the draft-noise offset and, when
 # SGLang hands the proposal its verify ids, writes [anchor | draft tokens] there (the
 # add and SGLang's concat after the chain, bitwise); markov_shard_logits: when SGLang asks
@@ -478,6 +484,7 @@ def slot_reasons() -> list[str]:
         ("attn_wo_a_fp8", "attn"),
         ("attn_compressor_priority", "attn"),
         ("attn_compressor_fast", "attn"),
+        ("attn_verify_core", "attn"),
         ("attn_core_lean", "attn"),
         ("attn_core_lean", "swapab_h8"),
         ("attn_core_lean", "wo_a_g1"),
@@ -675,7 +682,11 @@ def build(model, ctx):
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_nvidia_mega.deepseek_v41 import plan as slot_plan
-    from sgl_nvidia_mega.deepseek_v41.attention.chain import SWAPAB_MAX_ROWS
+    from sgl_nvidia_mega.deepseek_v41.attention.chain import (
+        SWAPAB_MAX_ROWS,
+        VERIFY_CORE_MAX_ROWS,
+        VERIFY_CORE_MIN_ROWS,
+    )
     from sgl_nvidia_mega.deepseek_v41.boundary import prenorm
     from sgl_nvidia_mega.deepseek_v41.runtime import bench, embedding
     from sgl_nvidia_mega.deepseek_v41.runtime.executor import (
@@ -796,6 +807,9 @@ def build(model, ctx):
         ),
         # muLLM's one-launch core: 8 local heads with the fused wo_a
         "attn_core_lean": any(a.core_lean for a in bound["attention"].values()),
+        # the one-launch core: 16 local heads and a covered width within its bounds
+        "attn_verify_core": any(a.verify_core for a in bound["attention"].values())
+        and any(VERIFY_CORE_MIN_ROWS <= w <= VERIFY_CORE_MAX_ROWS for w in pctx.widths),
         # muLLM's split-K wo_b + publish: hop A built with every target wo_b repacked
         "wo_b_publish_split": hop is not None and hop.wo_b_split,
         # the query's cluster launch: a chain with the low-latency wq_b, 1-8 rows
@@ -857,6 +871,9 @@ def build(model, ctx):
         a.attn.n_local_heads in CLUSTER_HEADS for a in bound["attention"].values()
     ):
         moot.add("attn_cluster_merge")
+    # and attn_verify_core without 16 local heads or a covered width within its bounds
+    if not built["attn_verify_core"]:
+        moot.add("attn_verify_core")
     # a default start leaves off the default-on slots with nothing to serve here (for
     # example hc_coeff_fused where the prenorm cannot run, as in batch-invariant mode)
     declined = (
