@@ -219,7 +219,7 @@ DRAFT_SLOTS = frozenset(
 # mailbox, which measured +16 us on the batch-1 verify graph; hop_a_wide: hop A at 17-48
 # rows, wo_b's publishing GEMM on one tall row tile per CTA (sm103/wo_b_publish.py) into the
 # wide mailbox hop B's 17-48 rows use, in place of SGLang's wo_b and its all-reduce + mHC
-# kernel, a numerics change (split-K summation order); aux_mean_wide: aux_mean_stats at
+# kernel, a numerics change (the consumer's rounding); aux_mean_wide: aux_mean_stats at
 # 17-48 rows too (bitwise); gate_router_wide: SGLang's router GEMM on its tensor-core
 # kernel (tiny_gemm_bf16) at 17-48 rows, not cuBLAS, a numerics change (summation order);
 # target_lm_head: the

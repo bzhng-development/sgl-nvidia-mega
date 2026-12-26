@@ -607,10 +607,14 @@ class TallPublishingGemmKernel(PublishingLowLatencyBlockscaledGemmKernel):
             ),
             tCtAcc[((None, None), 0, 0)],
         )
-        tDtAcc = tiled_copy_t2r.get_slice(epi_tid).partition_S(
-            tCtAcc[((None, None), 0, 0)]
+        thr_copy_t2r = tiled_copy_t2r.get_slice(epi_tid)
+        tDtAcc = thr_copy_t2r.partition_S(tCtAcc[((None, None), 0, 0)])
+        loaded = cute.make_rmem_tensor_like(
+            thr_copy_t2r.partition_D(
+                cute.make_identity_tensor((self.cta_m, self.cta_n))
+            ),
+            self.acc_dtype,
         )
-        loaded = cute.make_rmem_tensor(tDtAcc.shape, self.acc_dtype)
 
         mma_epilog_state = make_pipeline_state(PipelineUserType.Consumer, 1)
         cute.arch.mbarrier_wait(
@@ -882,8 +886,15 @@ ROW_TILE_MAX_ROWS = 16
 WIDE_CTA_ROWS = (24, 32, 48)
 WIDE_MAX_ROWS = WIDE_CTA_ROWS[-1]
 
-# (sm version, N, K, rows per CTA) -> tactic; benchmark/bench_deepseek_v41_hop_a_wide.py
-_WIDE_TACTICS: dict[tuple[int, int, int, int], Tactic] = {}
+# (sm version, N, K, rows per CTA) -> tactic. TP4's wo_b on a B300, us per launch (CUPTI,
+# 16 weights streaming from DRAM) at the tile's widest step: 4.0, 4.4 and 5.0, against the
+# stock GEMM's 4.8, 6.4 and 5.1. The best split-K tactics were 0 to 0.5 us faster and not
+# bitwise. benchmark/bench_deepseek_v41_hop_a_wide.py --sweep
+_WIDE_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
+    (103, 5120, 2048, 24): (128, 11, 1, 1),
+    (103, 5120, 2048, 32): (128, 10, 1, 1),
+    (103, 5120, 2048, 48): (128, 9, 1, 1),
+}
 
 
 def cta_rows(rows: int) -> int:
