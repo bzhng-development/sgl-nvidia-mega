@@ -167,6 +167,7 @@ class AttentionStep:
         q_cluster: bool = False,
         wo_a_fp8: bool = False,
         core_lean: bool = False,
+        verify_core: bool = False,
     ):
         self.attn = attn
         # swap-AB gathers the KV before its PDL wait on the low-ratio prepare (slot
@@ -198,6 +199,8 @@ class AttentionStep:
             )
         # slot swapab_h8: swap-AB on attention TP8's 8 local heads
         self.swapab = chain_ops and chain.swapab_applies(attn, heads8=swapab_h8)
+        # slot attn_verify_core: the one-launch core on attention TP4's 16 local heads
+        self.verify_core = verify_core and self.swapab and attn.n_local_heads == 16
         # slot attn_cluster_merge: swap-AB merges its tiles in the kernel where it applies
         self.cluster_merge = self.swapab and cluster_merge
         # slot wo_a_g1: the fused wo_a on attention TP8's 1 local group
@@ -300,6 +303,12 @@ class AttentionStep:
             return None
         return chain.core_lean_caches(self.attn, view, rows)
 
+    def verify_caches(self, rows: int, fb, view):
+        """Slot attn_verify_core: this step's caches where the core takes it, else None."""
+        if not (self.verify_core and chain.verify_core_takes(rows, fb, view)):
+            return None
+        return chain.verify_core_caches(self.attn, view, rows)
+
     def run(self, x, positions, fb, x_quant=None, publish=None, *, view) -> Any:
         """The layer's TP-partial attention output (``mhc.AttnOutput``) for input
         ``x`` (``x_quant``: the same input as MXFP8); ``publish``: see ``ops.wo_b``."""
@@ -309,7 +318,8 @@ class AttentionStep:
         rows = x.shape[0]
         use_chain = self.chain is not None and rows <= chain.NORM_QUANT_MAX_ROWS
         lean = self.lean_caches(rows, fb, view)
-        swapab = lean is None and self.takes_swapab(rows, fb, view)
+        core = self.verify_caches(rows, fb, view) if lean is None else None
+        swapab = lean is None and core is None and self.takes_swapab(rows, fb, view)
         with attn.maybe_use_decode_attn_tp(fb):
             path = self._prepare_path(rows, fb)
             if lean is not None:
@@ -333,7 +343,7 @@ class AttentionStep:
                     ),
                     publish,
                 )
-            if swapab:
+            if swapab or core is not None:
                 # the attention ropes the 16-head query; no 64-head pad
                 q = path(attn, x, positions, fb, view, None, x_quant, self.chain[1])
                 # the low-ratio prepare joins its KV / index streams before the query,
@@ -343,16 +353,27 @@ class AttentionStep:
                 # attention reads the layer's own sparse range after its wait
                 early = self.kv_before_wait and path is prepare.low_ratio
                 after_wait = early and self.index_after_wait
-                o = chain.sparse_decode(
-                    attn,
-                    view,
-                    q,
-                    positions,
-                    self.freqs,
-                    kv_before_wait=early,
-                    extra_after_wait=after_wait,
-                    cluster_merge=self.cluster_merge,
-                )
+                if core is not None:
+                    o = chain.verify_core_decode(
+                        attn,
+                        core,
+                        q,
+                        positions,
+                        self.freqs,
+                        kv_before_wait=early,
+                        extra_after_wait=after_wait,
+                    )
+                else:
+                    o = chain.sparse_decode(
+                        attn,
+                        view,
+                        q,
+                        positions,
+                        self.freqs,
+                        kv_before_wait=early,
+                        extra_after_wait=after_wait,
+                        cluster_merge=self.cluster_merge,
+                    )
                 tiles = _publish_row_tiles(rows, publish)
                 return ops.wo_b(
                     attn,

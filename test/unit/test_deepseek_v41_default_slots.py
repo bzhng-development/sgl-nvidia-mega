@@ -24,6 +24,7 @@ NUMERICS_DEFAULT_ON = {
     "attn_compressor_fast",
     "engram_gate_fuse",
     "draft_lm_head_bf16",
+    "attn_verify_core",
 }
 
 
@@ -31,8 +32,8 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 48
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 88
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 49
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 89
     assert runtime.TP8_DEFAULT_SLOTS <= on
 
 
