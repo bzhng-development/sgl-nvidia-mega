@@ -100,6 +100,7 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "hc_prenorm",
         "hop_b_wide",
         "hop_a_wide",
+        "gate_router_wide",
         "swapab_h8",
         "wo_a_g1",
         "target_lm_head",
@@ -221,7 +222,9 @@ DRAFT_SLOTS = frozenset(
 # rows, wo_b's publishing GEMM on one tall row tile per CTA (sm103/wo_b_publish.py) into the
 # wide mailbox hop B's 17-48 rows use, in place of SGLang's wo_b and its all-reduce + mHC
 # kernel, a numerics change (split-K summation order); aux_mean_wide: aux_mean_stats at
-# 17-48 rows too (bitwise); target_lm_head: the
+# 17-48 rows too (bitwise); gate_router_wide: SGLang's router GEMM on its tensor-core
+# kernel (tiny_gemm_bf16) at 17-48 rows, not cuBLAS, a numerics change (summation order);
+# target_lm_head: the
 # target's LM head on FlashInfer's low-M kernel at 1-8 rows, not bitwise; hop_b_quad_trigger:
 # hop B's finalize-publish lets the consumer launch right after its own wait, not at its end;
 # lm_head_pinned_tactic: the low-M LM heads on one fixed tactic per row count, untuned;
@@ -348,6 +351,7 @@ OPT_IN_SLOTS = (
     "hop_b_cap16",
     "hop_a_wide",
     "aux_mean_wide",
+    "gate_router_wide",
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
 )
@@ -438,6 +442,7 @@ def slot_reasons() -> list[str]:
         ("hop_a_batch2", "hop_a"),
         ("hop_a_wide", "hop_a_batch2"),
         ("aux_mean_wide", "aux_mean_stats"),
+        ("gate_router_wide", "moe"),
         ("attn_qkv_a", "attn"),
         ("attn_indexer", "attn"),
         ("attn_indexer_narrow", "attn_indexer"),
@@ -785,6 +790,7 @@ def build(model, ctx):
         and any(a.swapab and a.low_ratio for a in bound["attention"].values()),
         "aux_mean_stats": "aux_mean_stats" in SLOTS,
         "aux_mean_wide": "aux_mean_wide" in SLOTS,
+        "gate_router_wide": bool(getattr(bound["moe"], "router_wide", 0)),
         # built when the fast top-k serves a width past the default rows
         "gate_wide": any(
             s.fast_gate and w not in slot_plan.FAST_GATE_ROWS for w, s in slots.items()

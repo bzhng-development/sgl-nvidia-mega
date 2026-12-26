@@ -62,6 +62,7 @@ SGLANG_READS = {
     "srt/arg_groups/fields/*.py": ("ep_num_redundant_experts",),
     "srt/models/deepseek_v2.py": (
         "e_score_correction_bias_vl",
+        "tiny_router_gemm_max_tokens",
         "is_hash",
         "alt_stream",
         "num_fused_shared_experts",
@@ -288,12 +289,14 @@ class MoeSlot:
 class Bound(msgspec.Struct):
     """``moe.build``'s result: the slot of each layer whose pair built, by layer id,
     and why none was built ("" when built); why no shared expert took slot shared_ll;
-    why a layer's router did not take slot gate_route_early ("" when every one did)."""
+    why a layer's router did not take slot gate_route_early ("" when every one did); the
+    layers whose router slot gate_router_wide widened."""
 
     slots: dict = msgspec.field(default_factory=dict)
     reason: str = ""
     shared_reason: str = ""
     router_reason: str = ""
+    router_wide: int = 0
 
 
 def shared_topk_slots(config) -> int:
@@ -558,6 +561,21 @@ def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
         if why:
             skipped[i] = why
     return "; ".join(f"layer {i}: {why}" for i, why in sorted(skipped.items()))
+
+
+def widen_router(slots: dict) -> int:
+    """Slot gate_router_wide: SGLang's gate runs its tensor-core router GEMM up to the
+    routed pair's widest step, not 16 rows. cuBLAS's router starts after everything
+    before it on the stream; this one is a programmatic dependent, so it starts under
+    the hop's tail and the top-k under its own. Returns how many layers took it; the
+    choice depends on the shape and dtype alone, so the ranks agree."""
+    from sgl_nvidia_mega.deepseek_v41.plan import ROUTED_MAX_ROWS
+
+    gates = [s.mlp.gate for s in slots.values()]
+    served = [g for g in gates if g.tiny_router_gemm_max_tokens > 0]
+    for gate in served:
+        gate.tiny_router_gemm_max_tokens = ROUTED_MAX_ROWS
+    return len(served)
 
 
 def _bind_shared(slots: dict, widths) -> str:

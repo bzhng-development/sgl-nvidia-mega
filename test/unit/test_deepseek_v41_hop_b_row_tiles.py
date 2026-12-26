@@ -179,6 +179,17 @@ def test_the_plan_serves_hop_a_past_16_rows_only_with_the_slot(wide):
     assert served == ([6, 12, 18, 24, 48] if wide else [6, 12])
 
 
+def test_gate_router_wide_only_raises_a_cut_off_sglang_set():
+    from sgl_nvidia_mega.deepseek_v41.moe import routed
+
+    gates = [SimpleNamespace(tiny_router_gemm_max_tokens=n) for n in (16, -1)]
+    slots = {
+        i: SimpleNamespace(mlp=SimpleNamespace(gate=g)) for i, g in enumerate(gates)
+    }
+    assert routed.widen_router(slots) == 1
+    assert [g.tiny_router_gemm_max_tokens for g in gates] == [plan.ROUTED_MAX_ROWS, -1]
+
+
 def test_wo_a_writes_row_tile_scales_only_for_the_8_row_tiles():
     """9-16 rows publish on 8-row tiles; the tall tile of 17-48 rows reads plain scales."""
     from sgl_nvidia_mega.deepseek_v41.attention.step import _publish_row_tiles

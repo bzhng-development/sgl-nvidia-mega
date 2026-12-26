@@ -69,6 +69,14 @@ def build(model, ctx, group) -> routed.Bound:
         widths=ctx.widths,
         **gemm2_options(SLOTS),
     )
+    if "gate_router_wide" in SLOTS:
+        # after the early routers, which are checked at the rows SGLang's cut-off gives
+        bound.router_wide = routed.widen_router(bound.slots)
+        logger.info(
+            "NVIDIA megakernel: DeepSeek-V4.1 MoE: tensor-core router GEMM at every "
+            "routed width (gate_router_wide) in %d layers",
+            bound.router_wide,
+        )
     logger.info(
         "NVIDIA megakernel: DeepSeek-V4.1 MoE: routed experts on the GEMM pair in %d "
         "layers, fast gate in %d, shared expert on the low-latency GEMM in %d (%s; "

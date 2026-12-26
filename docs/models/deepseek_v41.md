@@ -112,6 +112,7 @@ Opt-in slots (run only when listed):
 | `hop_b_cap16` | bitwise | Hop B's row tiles at 9-16 rows only | No served gain shown (`+16 us` on the batch-1 verify graph) |
 | `hop_a_wide` | **numerics change** | With `hop_a_batch2`: hop A at 17-48 rows (batch 3-8). `wo_b`'s publishing GEMM holds the whole step in one row tile per CTA and stores into the wide mailbox `hop_b_wide` uses; the split-K additions run in another order than SGLang's `wo_b` | Not measured in serving yet |
 | `aux_mean_wide` | bitwise | With `aux_mean_stats`: the capture means stay on the mHC stats stream at 17-48 rows | Not measured in serving yet |
+| `gate_router_wide` | **numerics change** | With `moe`: SGLang's router GEMM on its tensor-core kernel at 17-48 rows, where SGLang switches to cuBLAS past 16; it starts under the hop before it and the top-k under its tail | Not measured in serving yet |
 
 Listing `sm148` admits the 148 SMs of a B300 instead of the 152 required otherwise.
 

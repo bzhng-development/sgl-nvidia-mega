@@ -7,6 +7,8 @@ FlashInfer GEMM SGLang's wo_b runs.
   --sweep   microseconds per launch (CUPTI, CUDA graph, cold L2, --layers weights) of
             the stock GEMM (untuned, then autotuned as SGLang does) and of the
             publishing kernel's
+  --router  SGLang's two router GEMMs at the same rows (slot gate_router_wide): time of
+            each alone, and of a wo_b -> router chain; error against FP64
 
 ``multimem.st`` is undefined on an ordinary address, so on one GPU the 16-byte
 multicast store is replaced, before any kernel compiles, by one ordinary store per
@@ -299,11 +301,56 @@ def run_sweep(args):
                       + " ".join(f"{t}:{u:.2f}" for u, _, t in best), flush=True)  # fmt: skip
 
 
+def run_router(args):
+    from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+    from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+    gen = torch.Generator(device="cuda").manual_seed(9)
+    routers = [
+        (torch.randn(384, HIDDEN, device="cuda", generator=gen) / 71).bfloat16()
+        for _ in range(args.layers)
+    ]
+    linears = [make_linear(gen) for _ in range(args.layers)]
+    kernels = {
+        "cublas": linear_bf16_fp32,
+        "tiny": lambda x, w: tiny_gemm_bf16(x, w, out_dtype=torch.float32),
+    }
+    failures = 0
+    for rows in args.rows:
+        x = torch.randn(rows, HIDDEN, device="cuda", generator=gen).bfloat16()
+        _, qa, _ = activation(rows, gen)
+        want = x.double() @ routers[0].double().t()
+        size = x.double().abs() @ routers[0].double().abs().t()
+        line = []
+        for name, gemm in kernels.items():
+            got = gemm(x, routers[0])
+            error = ((got.double() - want).abs() / size).max().item()
+            # K FP32 additions: far below K * 2^-24 = 3e-4
+            failures += not error < 1e-5
+
+            def alone(gemm=gemm, x=x):
+                for w in routers:
+                    gemm(x, w)
+
+            def chain(gemm=gemm, qa=qa):
+                for linear, w in zip(linears, routers):
+                    gemm(stock(linear, qa), w)
+
+            line.append(
+                f"{name} {cupti_us(alone, args.layers, args.iters):.2f} us, after wo_b "
+                f"{cupti_us(chain, args.layers, args.iters):.2f} us/pair, "
+                f"error/(|x||w|) {error:.2g}"
+            )
+        print(f"router rows={rows}: " + "; ".join(line), flush=True)
+    return failures
+
+
 def main():
     ints = lambda s: [int(v) for v in s.split(",")]  # noqa: E731
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--gemm", action="store_true")
     p.add_argument("--sweep", action="store_true")
+    p.add_argument("--router", action="store_true")
     p.add_argument("--rows", type=ints, default=[18, 24, 30, 36, 42, 48])
     p.add_argument("--cta-n", type=ints, default=[24, 32, 48])
     p.add_argument("--tactic", type=lambda s: [tuple(ints(t)) for t in s.split("/")])
@@ -318,6 +365,8 @@ def main():
             failures += run_gemm(args)
         if args.sweep:
             run_sweep(args)
+        if args.router:
+            failures += run_router(args)
     raise SystemExit(1 if failures else 0)
 
 
