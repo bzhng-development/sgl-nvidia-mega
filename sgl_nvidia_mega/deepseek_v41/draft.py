@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""DeepSeek-V4.1-Flash's DSpark draft on SM103 (GB300): the megakernel draft spec.
+"""DeepSeek-V4.1-Flash's DSpark draft on Blackwell: the megakernel draft spec.
 
 With slot "draft" the draft's forward runs on the megakernel's steps
 (``draft_step.DraftDecode``); otherwise it stays SGLang's. Either way the spec offers

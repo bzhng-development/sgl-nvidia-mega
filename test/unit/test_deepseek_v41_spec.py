@@ -125,7 +125,7 @@ BREAKABLE = with_phase(
         (dict(kv_cache_dtype="auto"), "kv_cache_dtype 'auto'"),
         (dict(speculative_algorithm="EAGLE"), "speculative_algorithm 'EAGLE'"),
         (dict(cuda_graph_config=BREAKABLE), "decode CUDA graphs"),
-        (dict(isa="sm_100"), "not sm_100"),
+        (dict(isa="sm_90"), "not sm_90"),
     ],
 )
 def test_each_refusal_names_its_reason(kw, want):
@@ -138,8 +138,10 @@ TP8_EP2 = dict(
 )
 
 
-def test_tp8_with_ep2_over_two_trays_is_accepted():
-    assert _refusal(**TP8_EP2) == ""
+@pytest.mark.parametrize("isa", ["sm_100", "sm_103"])
+@pytest.mark.parametrize("redundant", [0, 384])
+def test_tp8_with_ep2_is_accepted(isa, redundant):
+    assert _refusal(isa=isa, ep_num_redundant_experts=redundant, **TP8_EP2) == ""
     assert {"nnodes", "ep_size"} <= spec.SPEC.requires.server_args.keys()
 
 

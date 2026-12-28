@@ -3,13 +3,14 @@
 | GPU | Tensor parallel | Coverage |
 | --- | --- | --- |
 | GB300 (SM103); 148-SM B300 (SM103) with `sm148` | 4 | DSpark target verify steps of 1 to 384 rows (batch 1 to 64 at 6 rows a request); on B300, speed was measured at one request only, serving passed a GSM8K canary at client concurrency 12 and 16 with decode CUDA graphs up to batch 16 (DSpark block 5), and larger batches and other block sizes rely on the kernel tests |
+| B200 and GB200 (SM100) | 4 or 8 (MoE TP4 x EP2) | Implemented, awaiting on-hardware validation. See [TP8 + EP2](#tp8--ep2) for the residency setting. |
 | GB300 (SM103) | 8, with the MoE at TP4 x EP2 (two trays, one NVLink domain) | The same verify widths and the DSpark draft step; served and measured at one request (DSpark block 5); larger batches rely on the world-8 kernel tests. See [TP8 + EP2](#tp8--ep2) |
 
 Larger verify steps, prefill and extend run SGLang's standard path. The draft spec provides the DSpark proposal. At TP4 and TP8 the package owns the DSpark round through SGLang's whole-round binding, selecting fused acceptance, deferred KV and metadata paths from the build's capabilities. A batch whose padded verify step the target build does not cover (above 384 rows, or above 48 rows with a slot list that leaves out `two_shot`) runs SGLang's DSpark round without CUDA graphs; TP rank 0 logs the reason once. A draft forward of more than 48 rows (above 9 requests at DSpark block 5) runs SGLang's draft forward instead of the draft megakernel, which has no point to join the forked deferred KV stores; the round waits for them before the forward, measured 0.12 % slower than before the move at 16 requests. Extending the draft megakernel's widths removes it. Disaggregated PD decode (`--disaggregation-mode decode`) is also admitted when prefill and decode match TP size per SGLang's DeepSeek-V4.1 DSpark PD requirement.
 
 ## Requirements
 
-- 4 x GB300, or 4 x 148-SM B300 (SM103) with `sm148` in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`; at TP8 + EP2, 8 x GB300 on two trays of one NVLink domain
+- Four GPUs on one node for TP4 or eight GPUs in one NVLink domain for TP8 + EP2. The default is 152 SMs per GPU. Use `sm148` for 148-SM devices.
 - FlashInfer with its low-latency block-scaled GEMM as in 0.7.6.post1
 - Waits on another GPU have a deadline below SGLang's watchdog. A rank that misses it faults at address 0x0, so no token from a failed step is returned.
 
@@ -110,11 +111,15 @@ Opt-in slots (run only when listed):
 | `draft_lm_head_mxfp8` | **measurement only** | With `draft_lm_head`: the draft's LM head on the MXFP8 copy | The checkpoint ships one BF16 `head.weight` shared by the target and the draft, and InferenceX's review rules forbid a draft head below the checkpoint's precision (`plan.MEASUREMENT_ONLY_SLOTS`) |
 | `hop_b_cap16` | bitwise | Hop B's row tiles at 9-16 rows only | No served gain shown (`+16 us` on the batch-1 verify graph) |
 
-Listing `sm148` admits the 148 SMs of a B300 instead of the 152 required otherwise.
-
 ## TP8 + EP2
 
-On two GB300 trays of one NVLink domain the spec admits one more layout: attention TP8 with the MoE at TP4 x EP2 (`--tp 8 --ep-size 2`). Each EP half holds 192 of the 384 routed experts and the shared expert is split over all 8 ranks, as SGLang loads them; every other (tp, ep) pair, TP4 over several nodes, a non-trivial expert placement and `SGLANG_SHARED_EXPERT_TP1` are refused at startup. The recommended launch, on each tray (`--node-rank 0` and `1`):
+For 152-SM GB200 leave `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` unset and use the two-tray command below. For eight 148-SM B200s on one node omit `--nnodes`, `--node-rank`, `--dist-init-addr` and the multi-node NCCL settings. To keep the default slot selection on a 148-SM B200 or B300, list all shipped slots plus `sm148` before launch. Listing only `sm148` selects stock step functions.
+
+```bash
+export SGLANG_NVIDIA_MEGAKERNEL_SLOTS=$(python -c "from sgl_nvidia_mega.deepseek_v41.runtime import SHIPPED_SLOTS as s; print(','.join((*s, 'sm148')))")
+```
+
+The spec admits attention TP8 with the MoE at TP4 x EP2 (`--tp 8 --ep-size 2`). By default each EP half holds 192 of the 384 routed experts and the shared expert is split over all 8 ranks, as SGLang loads them; every other (tp, ep) pair, TP4 over several nodes, a non-trivial expert placement and `SGLANG_SHARED_EXPERT_TP1` are refused at startup. Set `TRAY0_ADDR` to the first tray's `host:port` and launch on each tray with its own `--node-rank` (0 or 1).
 
 ```bash
 SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1 \
@@ -122,7 +127,7 @@ SGLANG_SPEC_TP_SYNC=rng,-dspark-accept-sample \
 NCCL_CUMEM_ENABLE=1 NCCL_MNNVL_ENABLE=1 \
 python -m sglang.launch_server \
   --model-path deepseek-ai/DeepSeek-V4.1-Flash \
-  --tp 8 --ep-size 2 --nnodes 2 --node-rank 0 --dist-init-addr <tray-0 host>:<port> \
+  --tp 8 --ep-size 2 --nnodes 2 --node-rank 0 --dist-init-addr "$TRAY0_ADDR" \
   --moe-a2a-backend none --moe-runner-backend flashinfer_mxfp4 \
   --kv-cache-dtype fp8_e4m3 \
   --dsv4-attn-backend flashmla \
@@ -142,7 +147,7 @@ For serving one request at a time, add `--max-running-requests 1` (and `--cuda-g
 
 Optionally also pass `--ep-num-redundant-experts 384`: with the trivial placement every expert-parallel rank then holds all 384 routed experts, and slot `moe_balanced` deals each step's experts over both EP groups, about 67 us less per step at one request. It costs about 47 GB more weights per GPU (52 GB to 99 GB on GB300) and a correspondingly smaller KV pool, so it is left to the user; without it the startup log says `moe_balanced` is idle and names the flag. FlashInfer's autotune then also tunes its routed MoE for 384 local experts at startup (about 45 s more).
 
-So the one-request configuration is the launch above with `--max-running-requests 1`, optionally `--ep-num-redundant-experts 384`, and no slot list. Setting `SGLANG_DSV4_KV_LAYOUT` yourself, or listing `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` without `attn_core_lean` and `attn_core_lean_window_split`, keeps your choice.
+So the one-request configuration is the launch above with `--max-running-requests 1`, optionally `--ep-num-redundant-experts 384`, and the default slot selection described above. Setting `SGLANG_DSV4_KV_LAYOUT` yourself, or listing `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` without `attn_core_lean` and `attn_core_lean_window_split`, keeps your choice.
 
 SGLang fuses its all-reduce + mHC posts only at TP2 and TP4. At TP8 the target's posts run on the plugin's hops (hop A, hop B and the two-shot) and the draft's posts on a Lamport mailbox of their own (slot `draft_hop`, shipped; it builds nothing at TP4). At startup the draft logs each requested draft slot as built, declined (with the reason) or not needed.
 

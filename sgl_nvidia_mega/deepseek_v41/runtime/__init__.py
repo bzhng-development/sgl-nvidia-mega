@@ -15,9 +15,9 @@ import msgspec
 # served at batch 1 (a 95 % interval below zero; the TP8_DEFAULT_SLOTS and attn_core_lean
 # as a group, in the full stack at attention TP8) and passed the accuracy checks, and each
 # is bitwise with the path it replaces except those in NUMERICS_CHANGE_SLOTS. On a default
-# start (no SLOTS_ENV) one that has nothing to serve stays off instead of refusing the
+# start one that has nothing to serve stays off instead of refusing the
 # start (see default_takes for where a default start takes the TP8_DEFAULT_SLOTS and
-# attn_core_lean); listed in SLOTS_ENV it must build like any other slot.
+# attn_core_lean). A custom list requires every listed slot to build.
 # markov_shard_logits and moe_balanced act only when SGLang asks for them
 # (step_logits_shard_only; balanced or redundant expert storage), and otherwise leave the
 # step as it was.
@@ -336,9 +336,9 @@ OPT_IN_SLOTS = (
     "lm_head_pinned_tactic",
     "draft_lm_head_mxfp8",
 )
-# Hardware covered only when listed in the same variable (sm148: the 148 SMs of a B300,
-# the target spec's resident blocks)
+# The target's residency opt-in for 148-SM B200 and B300.
 OPT_IN_COVERAGE = ("sm148",)
+_SHIPPED_SM148 = frozenset((*SHIPPED_SLOTS, "sm148"))
 SLOTS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
 
 
@@ -355,9 +355,10 @@ SLOTS = _requested_slots()
 
 
 def default_start() -> bool:
-    """No ``SLOTS_ENV``: the default slots, each left off where it has nothing to serve
-    (or, as wo_b_publish_split at TP4, where it measured slower)."""
-    return os.environ.get(SLOTS_ENV) is None
+    """The full shipped list plus the residency opt-in needs the same filtering
+    as an unset list, e.g. leave moe_balanced off without redundant experts.
+    A partial list (including sm148 alone for stock) stays explicit."""
+    return os.environ.get(SLOTS_ENV) is None or SLOTS == _SHIPPED_SM148
 
 
 def kv_layout() -> str:

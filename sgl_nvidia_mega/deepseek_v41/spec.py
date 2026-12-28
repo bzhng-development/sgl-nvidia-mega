@@ -104,14 +104,13 @@ def decode_graph_backends() -> frozenset:
 
 
 def resident_blocks() -> int:
-    """GB300's 152 SMs, within which the GEMM pair's persistent schedule and the
-    Lamport consumer stay; with "sm148" listed, a B300's 148: no DeepSeek-V4.1 kernel
-    pins a 152-CTA grid."""
+    """The persistent GEMM pair and Lamport consumer have no fixed 152-CTA
+    grid. Lower the residency floor for 148-SM B200 and B300 by opt-in."""
     return 148 if "sm148" in SLOTS else 152
 
 
-# (tp_size, ep_size) served: TP4 on one GB300 tray; attention TP8 + MoE TP4 x EP2 on
-# two trays of one NVLink domain (MoE-TP groups ranks 0-3 and 4-7, EP pairs i, i + 4)
+# TP4 on one node or attention TP8 + MoE TP4 x EP2 in one NVLink domain
+# (MoE-TP groups ranks 0-3 and 4-7, EP pairs i, i + 4).
 TOPOLOGIES = frozenset({(4, 1), (8, 2)})
 
 
@@ -156,7 +155,7 @@ def engram_reasons(cfg) -> list[str]:
 
 
 REQUIREMENTS = NvidiaRequirements(
-    device_targets=frozenset({"sm_103"}),
+    device_targets=frozenset({"sm_100", "sm_103"}),
     tp_sizes=frozenset(tp for tp, _ in TOPOLOGIES),
     resident_blocks=resident_blocks(),
     dtypes=frozenset({"bfloat16"}),
@@ -176,8 +175,8 @@ REQUIREMENTS = NvidiaRequirements(
         "enable_encoder_swa_bounded_replay": frozenset({False}),
         # the kernels read weights in place, after SGLang's last conversion
         "startup_weight_load_mode": frozenset({"serial"}),
-        # EP2: the trivial expert placement (rank r holds experts [r * 192, r * 192 +
-        # 192)), which the routed pair's expert window assumes
+        # Trivial EP2 placement gives each group a 192-expert window at R0
+        # or all 384 experts in router order at R384 (moe.routed.layer_weights).
         "ep_num_redundant_experts": frozenset({0, 384}),
         "init_expert_location": frozenset({"trivial"}),
         "ep_dispatch_algorithm": frozenset({None}),
@@ -357,7 +356,6 @@ def _build(model, hf_config, ctx):
 SPEC = NvidiaMegakernelSpec(
     name="DeepSeek-V4.1",
     requires=REQUIREMENTS,
-    # TP8 spans two trays; its MoE runs TP4 x EP2 (topology_reasons admits only that)
     numerics=NUMERICS,
     # the two-shot slot alone covers the widths past the routed-expert pair
     max_rows=max_rows("two_shot" in SLOTS),

@@ -190,6 +190,11 @@ def select_tactic(
     if pinned is None and bucket == MAX_ROWS:
         pinned = PINNED_TACTICS.get((sm_version, n, k))
     offered = offered_tactics(n, k, min(bucket, MAX_ROWS))
+    if not offered:
+        raise ValueError(
+            f"FlashInfer offers no low-latency MXFP8 tactic for sm_{sm_version} "
+            f"N={n} K={k} bucket={bucket}"
+        )
     if pinned in offered:
         return pinned
     if pinned is not None:
